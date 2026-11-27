@@ -2331,6 +2331,17 @@ namespace stream {
         session::stop(*session);
         return;
       }
+      {
+        // PLANK pen diag: name each native input type the first time any session sends it.
+        static std::atomic<std::uint32_t> seen_input_types {0};
+        if (type < 32) {
+          const auto bit = std::uint32_t {1} << type;
+          if (!(seen_input_types.fetch_or(bit, std::memory_order_relaxed) & bit)) {
+            BOOST_LOG(info) << "PLANK pen diag: first native input of type "sv << static_cast<unsigned>(type)
+                            << " (size "sv << payload_size << (is_viewer(session) ? ", from a viewer)"sv : ")"sv);
+          }
+        }
+      }
       if (is_viewer(session)) {
         // A viewer's input reaches the desktop only while the owner has
         // handed it control, and then through the controller's own input
@@ -2367,6 +2378,12 @@ namespace stream {
       }
       if (attached_viewers.load() != 0 && type != PLANK_TRANSPORT_INPUT_CLIPBOARD_OFFER &&
           !owner_input_allowed(session, type, payload.data(), payload_size)) {
+        if (type == PLANK_TRANSPORT_INPUT_PEN) {
+          static std::atomic<int> held_back_count {0};
+          if (held_back_count.fetch_add(1, std::memory_order_relaxed) < 3) {
+            BOOST_LOG(info) << "PLANK pen diag: dropped: owner input held back while a viewer is attached"sv;
+          }
+        }
         continue;
       }
       if (type == PLANK_TRANSPORT_INPUT_CLIPBOARD_OFFER) {

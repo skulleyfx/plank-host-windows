@@ -54,6 +54,19 @@ constexpr int WHEEL_DELTA = 120;  ///< Standard Windows wheel delta used to norm
 using namespace std::literals;
 
 namespace input {
+  namespace {
+    /**
+     * @brief Log the first few times a pen event reaches one step of the pen path.
+     *
+     * Diagnostic for pens that never reach the Windows synthetic pen: shows
+     * which step is the last one an event gets to.
+     */
+    void pen_diag(std::atomic<int> &count, std::string_view step) {
+      if (count.fetch_add(1, std::memory_order_relaxed) < 3) {
+        BOOST_LOG(info) << "PLANK pen diag: "sv << step;
+      }
+    }
+  }  // namespace
 
   constexpr auto VKEY_SHIFT = 0x10;  ///< Windows virtual-key code for shift.
   constexpr auto VKEY_LSHIFT = 0xA0;  ///< Windows virtual-key code for lshift.
@@ -1027,7 +1040,11 @@ namespace input {
    */
   template<typename Packet>
   std::optional<absolute_pointer_data_t> prepare_absolute_pointer_data(std::shared_ptr<input_t> &input, Packet packet) {
+    static std::atomic<int> mouse_off_count {0};
+    static std::atomic<int> no_port_count {0};
+    static std::atomic<int> bad_port_count {0};
     if (!config::input.mouse) {
+      pen_diag(mouse_off_count, "dropped: mouse input is turned off in the host config"sv);
       return std::nullopt;
     }
 
@@ -1037,11 +1054,13 @@ namespace input {
       {65535.f, 65535.f}
     );
     if (!coords) {
+      pen_diag(no_port_count, "dropped: no touch port for this stream yet"sv);
       return std::nullopt;
     }
 
     auto touch_port = monitor_touch_port(input->touch_port, *coords);
     if (!touch_port) {
+      pen_diag(bad_port_count, "dropped: touch port has no usable size"sv);
       return std::nullopt;
     }
 
@@ -1084,6 +1103,8 @@ namespace input {
       pointer_data->contact_area.second,
     };
 
+    static std::atomic<int> handed_count {0};
+    pen_diag(handed_count, input->client_context ? "handing pen to the platform backend"sv : "handing pen to the platform backend with NO client context"sv);
     platf::pen_update(input->client_context.get(), pointer_data->touch_port, pen);
   }
 
@@ -1436,6 +1457,8 @@ namespace input {
         return true;
       }
       case PLANK_TRANSPORT_INPUT_PEN: {
+        static std::atomic<int> received_count {0};
+        pen_diag(received_count, "native pen packet received"sv);
         if (payload_size != PLANK_TRANSPORT_INPUT_PEN_SIZE ||
             payload[6] != 0 || payload[7] != 0 ||
             plank_transport_input_read_u32(payload + 28) != 0) {

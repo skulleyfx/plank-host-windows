@@ -18,6 +18,7 @@
 
 // standard includes
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <memory>
@@ -378,6 +379,10 @@ namespace platf {
   void pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen_event) {
     const auto &api = synthetic_pointer_api();
     if (!input) {
+      static std::atomic<int> no_input_count {0};
+      if (no_input_count.fetch_add(1, std::memory_order_relaxed) < 3) {
+        BOOST_LOG(info) << "PLANK pen diag: dropped: no per-client input context"sv;
+      }
       return;
     }
     if (!api.available()) {
@@ -391,6 +396,10 @@ namespace platf {
     const auto pen = raw->pen;  // keep alive for the repeat task below
     std::lock_guard lock {pen->mutex};
     if (!raw->pen_enabled) {
+      static std::atomic<int> disabled_count {0};
+      if (disabled_count.fetch_add(1, std::memory_order_relaxed) < 3) {
+        BOOST_LOG(info) << "PLANK pen diag: dropped: the synthetic pen is disabled for this client"sv;
+      }
       return;
     }
 
