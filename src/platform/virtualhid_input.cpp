@@ -131,7 +131,11 @@ namespace platf::virtualhid {
 
   client_context_t::client_context_t(input_context_t &input):
       global {&input} {
+#ifndef _WIN32
+    // Windows injects pen input through the synthetic pointer API instead; see
+    // src/platform/windows/input.cpp.
     set_pen_tablet_enabled(*this, true);
+#endif
   }
 
   void set_pen_tablet_enabled(client_context_t &context, const bool enabled) {
@@ -390,6 +394,7 @@ namespace platf {
     virtualhid::unicode(virtualhid::get_input_context(input), utf8, size);
   }
 
+#ifndef _WIN32
   void set_normalized_pen_enabled(client_input_t *input, const bool enabled) {
     if (!input) {
       return;
@@ -404,5 +409,6 @@ namespace platf {
   void pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen) {
     virtualhid::pen_update(virtualhid::get_client_context(input), touch_port, pen);
   }
+#endif
 
 }  // namespace platf

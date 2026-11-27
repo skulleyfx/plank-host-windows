@@ -24,6 +24,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 // local includes
 #include "src/plank_shared_screen.h"
@@ -44,6 +45,8 @@ namespace plank::pen_feedback {
   constexpr std::string_view account_key = "account";
   /// Key of the saved SPI_GETPENVISUALIZATION value.
   constexpr std::string_view pen_visualization_key = "pen_visualization";
+  /// Key of a diagnostic line the helper prints for the host to log.
+  constexpr std::string_view diagnostic_key = "note";
   /// Key of the saved SPI_GETGESTUREVISUALIZATION value.
   constexpr std::string_view gesture_visualization_key = "gesture_visualization";
 
@@ -182,6 +185,30 @@ namespace plank::pen_feedback {
       }
     }
     return saved;
+  }
+
+  /**
+   * @brief Collect the diagnostic lines (note=...) a helper printed.
+   *
+   * @param text Helper output.
+   * @return The text after "note=" of each such line, in order.
+   */
+  inline std::vector<std::string> diagnostic_lines(const std::string_view text) {
+    std::vector<std::string> notes;
+    std::size_t start = 0;
+    while (start <= text.size()) {
+      auto end = text.find('\n', start);
+      if (end == std::string_view::npos) {
+        end = text.size();
+      }
+      const auto line = detail::trim(text.substr(start, end - start));
+      start = end + 1;
+      const auto equals = line.find('=');
+      if (equals != std::string_view::npos && detail::trim(line.substr(0, equals)) == diagnostic_key) {
+        notes.emplace_back(detail::trim(line.substr(equals + 1)));
+      }
+    }
+    return notes;
   }
 
   /**

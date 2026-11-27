@@ -75,37 +75,96 @@ namespace plank::pen_feedback {
     // Helper side: runs as the console user, in that user's session.
     // ---------------------------------------------------------------------
 
-    std::optional<std::uint32_t> read_setting(const UINT get_action) {
-      UINT value = 0;
-      if (!SystemParametersInfoW(get_action, 0, &value, 0)) {
-        return std::nullopt;
+    /**
+     * @brief Report one line to the host, which logs it from the helper's output.
+     *
+     * The helper runs in the user's session and has no log of its own; the
+     * host reads these lines back and writes them to its log. parse_saved()
+     * ignores them.
+     */
+    void helper_note(const std::string &text) {
+      std::fputs((std::string {diagnostic_key} + "=" + text + "\n").c_str(), stdout);
+      std::fflush(stdout);
+    }
+
+    /**
+     * @brief Read a visualization setting; the value, or no value when Windows refuses.
+     *
+     * Documented as a pointer to a ULONG with uiParam 0. Some builds want the
+     * size of the ULONG in uiParam, so that is tried when the first call fails.
+     */
+    std::optional<std::uint32_t> read_setting(const UINT get_action, const char *name = nullptr) {
+      ULONG value = 0;
+      if (SystemParametersInfoW(get_action, 0, &value, 0)) {
+        return static_cast<std::uint32_t>(value);
       }
-      return value;
+      const auto first_error = GetLastError();
+      value = 0;
+      if (SystemParametersInfoW(get_action, sizeof(value), &value, 0)) {
+        return static_cast<std::uint32_t>(value);
+      }
+      if (name != nullptr) {
+        helper_note("get "s + name + " failed: error " + std::to_string(first_error) + " (uiParam 0), error " +
+                    std::to_string(GetLastError()) + " (uiParam sizeof(ULONG))");
+      }
+      return std::nullopt;
     }
 
     /**
      * @brief Set a visualization setting for this sign-in only, and check it took.
+     *
+     * Nothing is written when the setting already has the wanted value, so a
+     * restore of a value that never changed cannot fail on the SET call.
+     * Otherwise the calls are tried in turn until one reads back as the wanted
+     * value: a pointer to a ULONG with uiParam 0 (the documented form), the same
+     * with uiParam = sizeof(ULONG), then the value itself in pvParam. Each
+     * failure is reported with its Windows error so the host log names it.
      */
-    bool write_setting(const UINT set_action, const UINT get_action, const std::uint32_t value) {
-      UINT setting = value;
-      return SystemParametersInfoW(set_action, 0, &setting, SPIF_SENDCHANGE) &&
-             read_setting(get_action) == value;
+    bool write_setting(const UINT set_action, const UINT get_action, const std::uint32_t value, const char *name) {
+      if (read_setting(get_action) == value) {
+        return true;
+      }
+
+      constexpr const char *forms[] = {"pointer, uiParam 0", "pointer, uiParam sizeof(ULONG)", "value in pvParam"};
+      for (int form = 0; form < 3; ++form) {
+        ULONG setting = value;
+        BOOL ok = FALSE;
+        if (form == 0) {
+          ok = SystemParametersInfoW(set_action, 0, &setting, SPIF_SENDCHANGE);
+        } else if (form == 1) {
+          ok = SystemParametersInfoW(set_action, sizeof(setting), &setting, SPIF_SENDCHANGE);
+        } else {
+          ok = SystemParametersInfoW(set_action, 0, reinterpret_cast<PVOID>(static_cast<ULONG_PTR>(value)), SPIF_SENDCHANGE);
+        }
+        const auto error = ok ? ERROR_SUCCESS : GetLastError();
+        const auto now = read_setting(get_action);
+        if (ok && now == value) {
+          if (form != 0) {
+            helper_note("set "s + name + " needed the form: " + forms[form]);
+          }
+          return true;
+        }
+        helper_note("set "s + name + " to " + std::to_string(value) + " (" + forms[form] + ") " +
+                    (ok ? "returned success but reads back " + (now ? std::to_string(*now) : "nothing"s) :
+                          "failed: error " + std::to_string(error)));
+      }
+      return false;
     }
 
     int helper_suppress() {
       // Report every original before changing anything.
       saved_t old;
-      old.pen_visualization = read_setting(SPI_GETPENVISUALIZATION);
-      old.gesture_visualization = read_setting(SPI_GETGESTUREVISUALIZATION);
+      old.pen_visualization = read_setting(SPI_GETPENVISUALIZATION, "pen visualization");
+      old.gesture_visualization = read_setting(SPI_GETGESTUREVISUALIZATION, "gesture visualization");
       std::fputs(format_saved(old).c_str(), stdout);
       std::fflush(stdout);
 
       bool changed = !old.empty();
       if (old.pen_visualization) {
-        changed = write_setting(SPI_SETPENVISUALIZATION, SPI_GETPENVISUALIZATION, suppressed_pen_visualization(*old.pen_visualization)) && changed;
+        changed = write_setting(SPI_SETPENVISUALIZATION, SPI_GETPENVISUALIZATION, suppressed_pen_visualization(*old.pen_visualization), "pen visualization") && changed;
       }
       if (old.gesture_visualization) {
-        changed = write_setting(SPI_SETGESTUREVISUALIZATION, SPI_GETGESTUREVISUALIZATION, suppressed_gesture_visualization(*old.gesture_visualization)) && changed;
+        changed = write_setting(SPI_SETGESTUREVISUALIZATION, SPI_GETGESTUREVISUALIZATION, suppressed_gesture_visualization(*old.gesture_visualization), "gesture visualization") && changed;
       }
       return changed && old.pen_visualization && old.gesture_visualization ? 0 : 1;
     }
@@ -118,10 +177,10 @@ namespace plank::pen_feedback {
       const auto saved = parse_saved(text);
       bool restored = true;
       if (saved.pen_visualization) {
-        restored = write_setting(SPI_SETPENVISUALIZATION, SPI_GETPENVISUALIZATION, *saved.pen_visualization) && restored;
+        restored = write_setting(SPI_SETPENVISUALIZATION, SPI_GETPENVISUALIZATION, *saved.pen_visualization, "pen visualization") && restored;
       }
       if (saved.gesture_visualization) {
-        restored = write_setting(SPI_SETGESTUREVISUALIZATION, SPI_GETGESTUREVISUALIZATION, *saved.gesture_visualization) && restored;
+        restored = write_setting(SPI_SETGESTUREVISUALIZATION, SPI_GETGESTUREVISUALIZATION, *saved.gesture_visualization, "gesture visualization") && restored;
       }
       return restored ? 0 : 1;
     }
@@ -378,6 +437,15 @@ namespace plank::pen_feedback {
     }
 
     /**
+     * @brief Write the helper's own diagnostic lines to the host log.
+     */
+    void log_helper_notes(const std::string &output) {
+      for (const auto &note : diagnostic_lines(output)) {
+        BOOST_LOG(warning) << "Windows pen feedback helper: "sv << note;
+      }
+    }
+
+    /**
      * @brief Put the originals back, if their owner is the one signed in. Holds work_mutex().
      */
     void restore_locked() {
@@ -414,9 +482,11 @@ namespace plank::pen_feedback {
       }
 
       const auto run = platf::run_hidden_in_session(user.session_id, helper_command(arguments), helper_timeout);
+      log_helper_notes(run.output);
       if (!run.finished || run.exit_code != 0) {
         BOOST_LOG(warning) << "Couldn't restore Windows pen feedback for "sv << user.account
-                           << "; trying again after the next stream"sv;
+                           << " ("sv << (run.started ? (run.finished ? "helper exit code "s + std::to_string(run.exit_code) : "helper timed out"s) : "helper didn't start"s)
+                           << "); trying again after the next stream"sv;
         return;
       }
       remove_state();
@@ -446,8 +516,10 @@ namespace plank::pen_feedback {
 
       const auto run = platf::run_hidden_in_session(user.session_id, helper_command("suppress"), helper_timeout);
       if (!run.started) {
+        BOOST_LOG(warning) << "Couldn't start the Windows pen feedback helper for "sv << user.account;
         return;
       }
+      log_helper_notes(run.output);
       // The helper printed the originals before writing, so they are saved
       // even when it failed or had to be killed afterwards.
       const auto saved = keep_first_originals(pending, parse_saved(run.output), user.account);
@@ -459,7 +531,9 @@ namespace plank::pen_feedback {
       remembered() = saved;
 
       if (!run.finished || run.exit_code != 0) {
-        BOOST_LOG(warning) << "Turned only part of Windows pen feedback off for "sv << user.account;
+        BOOST_LOG(warning) << "Turned only part of Windows pen feedback off for "sv << user.account << " ("sv
+                           << (run.finished ? "helper exit code "s + std::to_string(run.exit_code) : "helper timed out"s)
+                           << "; see the helper lines above for the setting that failed)"sv;
       } else {
         BOOST_LOG(info) << "Turned Windows pen feedback off for "sv << user.account << " while the stream runs"sv;
       }

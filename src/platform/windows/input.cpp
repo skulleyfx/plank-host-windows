@@ -19,7 +19,10 @@
 // standard includes
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <memory>
+#include <mutex>
+#include <numbers>
 #include <thread>
 #include <vector>
 
@@ -28,6 +31,7 @@
 #include "src/config.h"
 #include "src/globals.h"
 #include "src/logging.h"
+#include "src/thread_pool.h"
 #include "src/platform/common.h"
 #include "src/platform/virtualhid_input.h"
 
@@ -63,19 +67,264 @@ namespace platf {
     };
   }
 
+  namespace {
+    /**
+     * @brief Win32 synthetic pointer entry points, loaded at run time (Windows 10 1809 and later).
+     */
+    struct synthetic_pointer_api_t {
+      decltype(CreateSyntheticPointerDevice) *create {};  ///< CreateSyntheticPointerDevice.
+      decltype(InjectSyntheticPointerInput) *inject {};  ///< InjectSyntheticPointerInput.
+      decltype(DestroySyntheticPointerDevice) *destroy {};  ///< DestroySyntheticPointerDevice.
+
+      /**
+       * @brief Whether every entry point exists on this Windows.
+       */
+      bool available() const {
+        return create && inject && destroy;
+      }
+    };
+
+    const synthetic_pointer_api_t &synthetic_pointer_api() {
+      static const synthetic_pointer_api_t api = [] {
+        synthetic_pointer_api_t loaded;
+        const auto user32 = GetModuleHandleA("user32.dll");
+        if (user32) {
+          loaded.create = reinterpret_cast<decltype(CreateSyntheticPointerDevice) *>(GetProcAddress(user32, "CreateSyntheticPointerDevice"));
+          loaded.inject = reinterpret_cast<decltype(InjectSyntheticPointerInput) *>(GetProcAddress(user32, "InjectSyntheticPointerInput"));
+          loaded.destroy = reinterpret_cast<decltype(DestroySyntheticPointerDevice) *>(GetProcAddress(user32, "DestroySyntheticPointerDevice"));
+        }
+        return loaded;
+      }();
+      return api;
+    }
+
+    // Active pointer interactions sent via InjectSyntheticPointerInput() are cancelled by
+    // Windows if not repeated within about a second, so the current state is refreshed.
+    constexpr auto pen_repeat_interval = 50ms;  ///< How often the pen state is re-injected.
+
+    // A lost "up" must not leave the tip down, or the pen in range, forever.
+    constexpr auto pen_idle_release = 30s;  ///< Silence after which an active pen is released.
+
+    // These are edge-triggered pointer state flags that are cleared after each injection.
+    constexpr auto edge_triggered_pointer_flags = POINTER_FLAG_DOWN | POINTER_FLAG_UP | POINTER_FLAG_CANCELED | POINTER_FLAG_UPDATE;
+
+    /**
+     * @brief One client's Windows synthetic pen.
+     *
+     * Shared with the repeat task, which can outlive the client's input context
+     * for one run, so it is held by shared_ptr. Everything is guarded by mutex.
+     */
+    struct synthetic_pen_t {
+      std::mutex mutex;  ///< Guards every member below.
+      HSYNTHETICPOINTERDEVICE device {};  ///< Synthetic pen device; null until the first pen event.
+      POINTER_TYPE_INFO info {};  ///< Current pen state.
+      thread_pool_util::ThreadPool::task_id_t repeat_task {};  ///< Pending repeat task.
+      std::uint64_t generation {};  ///< Bumped on every event so a stale repeat task stops.
+      std::chrono::steady_clock::time_point last_event {};  ///< When the client last sent a pen event.
+    };
+
+    /**
+     * @brief Whether the pen is in range or in contact.
+     */
+    bool pen_active(const synthetic_pen_t &pen) {
+      return (pen.info.penInfo.pointerInfo.pointerFlags & (POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT)) != 0;
+    }
+
+    /**
+     * @brief Inject the current pen state, following the input desktop if it changed.
+     *
+     * The service runs as SYSTEM, so after a switch to or from the UAC or lock
+     * screen the thread must join the new input desktop (syncThreadDesktop)
+     * before Windows accepts the input. If that is not enough, the device is
+     * recreated once. Holds pen.mutex.
+     *
+     * @return true if Windows accepted the input.
+     */
+    bool inject_pen_locked(synthetic_pen_t &pen) {
+      const auto &api = synthetic_pointer_api();
+      if (api.inject(pen.device, &pen.info, 1)) {
+        return true;
+      }
+      const auto first_error = GetLastError();
+
+      syncThreadDesktop();
+      if (api.inject(pen.device, &pen.info, 1)) {
+        return true;
+      }
+
+      // The device belongs to the desktop it was created on in some cases; make a new one.
+      api.destroy(pen.device);
+      pen.device = api.create(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT);
+      if (pen.device && api.inject(pen.device, &pen.info, 1)) {
+        BOOST_LOG(info) << "Recreated the virtual pen input device after the input desktop changed"sv;
+        return true;
+      }
+      SetLastError(first_error);
+      return false;
+    }
+
+    /**
+     * @brief Stop refreshing the pen. Holds pen.mutex.
+     */
+    void stop_pen_repeat_locked(synthetic_pen_t &pen) {
+      ++pen.generation;
+      if (pen.repeat_task) {
+        task_pool.cancel(pen.repeat_task);
+        pen.repeat_task = nullptr;
+      }
+    }
+
+    /**
+     * @brief Lift and cancel whatever the pen is doing, optionally destroying its device. Holds pen.mutex.
+     *
+     * Used for cancel, session end and when the pen goes quiet. Windows is told
+     * the tip came up (if it was down) and the interaction was cancelled, so
+     * neither the tip nor the barrel button can stay held.
+     */
+    void release_pen_locked(synthetic_pen_t &pen, const bool destroy_device) {
+      stop_pen_repeat_locked(pen);
+      if (!pen.device) {
+        return;
+      }
+
+      auto &pointer = pen.info.penInfo.pointerInfo;
+      if (pen_active(pen)) {
+        pointer.pointerFlags &= ~POINTER_FLAG_NEW;
+        pointer.pointerFlags |= (pointer.pointerFlags & POINTER_FLAG_INCONTACT) ? POINTER_FLAG_UP : POINTER_FLAG_UPDATE;
+        pointer.pointerFlags &= ~(POINTER_FLAG_INCONTACT | POINTER_FLAG_INRANGE | POINTER_FLAG_DOWN);
+        pointer.pointerFlags |= POINTER_FLAG_CANCELED;
+        pen.info.penInfo.penFlags = PEN_FLAG_NONE;
+        pen.info.penInfo.penMask = PEN_MASK_NONE;
+        pen.info.penInfo.pressure = 0;
+        if (!inject_pen_locked(pen)) {
+          BOOST_LOG(warning) << "Failed to cancel virtual pen input: "sv << GetLastError();
+        }
+      }
+      pen.info = {};
+
+      if (destroy_device) {
+        synthetic_pointer_api().destroy(pen.device);
+        pen.device = nullptr;
+      }
+    }
+
+    /**
+     * @brief Refresh the pen state so Windows doesn't time the interaction out.
+     *
+     * @param pen The client's pen.
+     * @param generation The generation this task was queued for; a later event supersedes it.
+     */
+    void repeat_pen(std::shared_ptr<synthetic_pen_t> pen, const std::uint64_t generation) {
+      std::lock_guard lock {pen->mutex};
+      if (pen->generation != generation || !pen->device || !pen_active(*pen)) {
+        return;
+      }
+
+      if (std::chrono::steady_clock::now() - pen->last_event > pen_idle_release) {
+        BOOST_LOG(info) << "Virtual pen input went quiet; releasing it"sv;
+        release_pen_locked(*pen, false);
+        return;
+      }
+
+      if (!inject_pen_locked(*pen)) {
+        BOOST_LOG(warning) << "Failed to refresh virtual pen input: "sv << GetLastError();
+      }
+      pen->repeat_task = task_pool.pushDelayed(repeat_pen, pen_repeat_interval, pen, generation).task_id;
+    }
+
+    /**
+     * @brief Fill in the pointer flags and desktop position for a pen event.
+     *
+     * The position is in absolute virtual-desktop pixels: the streamed
+     * monitor's offset (which the display code keeps relative to the top left
+     * of the virtual desktop, as the absolute mouse expects) plus the
+     * normalized position scaled to the monitor, shifted by the virtual desktop
+     * origin because Windows wants screen coordinates, which can be negative.
+     */
+    void populate_pen_pointer_info(POINTER_INFO &pointer, const touch_port_t &touch_port, const std::uint8_t event_type, const float x, const float y) {
+      const auto place = [&]() {
+        const auto max_x = std::max(touch_port.width - 1, 0);
+        const auto max_y = std::max(touch_port.height - 1, 0);
+        pointer.ptPixelLocation.x = GetSystemMetrics(SM_XVIRTUALSCREEN) + touch_port.offset_x +
+                                    std::clamp<LONG>(std::lround(std::clamp(x, 0.0F, 1.0F) * static_cast<float>(touch_port.width)), 0, max_x);
+        pointer.ptPixelLocation.y = GetSystemMetrics(SM_YVIRTUALSCREEN) + touch_port.offset_y +
+                                    std::clamp<LONG>(std::lround(std::clamp(y, 0.0F, 1.0F) * static_cast<float>(touch_port.height)), 0, max_y);
+      };
+
+      switch (event_type) {
+        case LI_TOUCH_EVENT_HOVER:
+          pointer.pointerFlags &= ~POINTER_FLAG_INCONTACT;
+          pointer.pointerFlags |= POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE;
+          place();
+          break;
+        case LI_TOUCH_EVENT_DOWN:
+          pointer.pointerFlags |= POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN;
+          place();
+          break;
+        case LI_TOUCH_EVENT_UP:
+          // We expect another hover if the pen stays in range
+          pointer.pointerFlags &= ~(POINTER_FLAG_INCONTACT | POINTER_FLAG_INRANGE);
+          pointer.pointerFlags |= POINTER_FLAG_UP;
+          break;
+        case LI_TOUCH_EVENT_MOVE:
+          pointer.pointerFlags |= POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE;
+          place();
+          break;
+        case LI_TOUCH_EVENT_HOVER_LEAVE:
+          pointer.pointerFlags &= ~(POINTER_FLAG_INCONTACT | POINTER_FLAG_INRANGE);
+          pointer.pointerFlags |= POINTER_FLAG_UPDATE;
+          break;
+#ifdef LI_TOUCH_EVENT_BUTTON_ONLY
+        case LI_TOUCH_EVENT_BUTTON_ONLY:
+          // Buttons can only change while the pen is in range
+          if (pointer.pointerFlags != POINTER_FLAG_NONE) {
+            pointer.pointerFlags |= POINTER_FLAG_UPDATE;
+          }
+          break;
+#endif
+        default:
+          BOOST_LOG(warning) << "Unknown pen event: "sv << static_cast<std::uint32_t>(event_type);
+          break;
+      }
+    }
+  }  // namespace
+
   /**
-   * @brief Per-client virtual devices for touch and pen input.
+   * @brief Per-client input state. Pen goes through the Win32 synthetic pointer API.
+   *
+   * The libvirtualhid pen tablet is not used on Windows: Windows maps a HID
+   * digitizer to a display of its own choosing and ignores the streamed
+   * monitor's position, while synthetic pointer input is placed in absolute
+   * desktop pixels, the same space as the absolute mouse.
    */
   struct client_input_raw_t: public client_input_t {
     /**
-     * @brief Create per-client raw input devices for touch and pen events.
+     * @brief Create per-client raw input state.
      *
      * @param input Platform input backend that receives the event.
      */
     explicit client_input_raw_t(input_t &input):
-        virtualhid {input->virtualhid} {}
+        virtualhid {input->virtualhid},
+        pen {std::make_shared<synthetic_pen_t>()} {}
 
-    virtualhid::client_context_t virtualhid;  ///< libvirtualhid client context.
+    ~client_input_raw_t() override {
+      set_pen_enabled(false);
+    }
+
+    /**
+     * @brief Allow or remove the synthetic pen; removing lifts and cancels it first.
+     */
+    void set_pen_enabled(const bool enabled) {
+      std::lock_guard lock {pen->mutex};
+      pen_enabled = enabled;
+      if (!enabled) {
+        release_pen_locked(*pen, true);
+      }
+    }
+
+    virtualhid::client_context_t virtualhid;  ///< libvirtualhid client context (no pen tablet on Windows).
+    std::shared_ptr<synthetic_pen_t> pen;  ///< Windows synthetic pen state, shared with its repeat task.
+    bool pen_enabled {true};  ///< Whether the synthetic pen accepts events. Guarded by pen->mutex.
   };
 
   /**
@@ -91,20 +340,160 @@ namespace platf {
     return static_cast<client_input_raw_t *>(input)->virtualhid;
   }
 
+  void set_normalized_pen_enabled(client_input_t *input, const bool enabled) {
+    if (input) {
+      static_cast<client_input_raw_t *>(input)->set_pen_enabled(enabled);
+    }
+  }
 
+  bool normalized_pen_enabled(client_input_t *input) {
+    if (!input || !synthetic_pointer_api().available()) {
+      return false;
+    }
+    auto &pen = *static_cast<client_input_raw_t *>(input)->pen;
+    // pen_enabled is guarded by the same mutex as the pen state.
+    std::lock_guard lock {pen.mutex};
+    return static_cast<client_input_raw_t *>(input)->pen_enabled;
+  }
 
+  void pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen_event) {
+    const auto &api = synthetic_pointer_api();
+    if (!input) {
+      return;
+    }
+    if (!api.available()) {
+      BOOST_LOG(warning) << "Pen input requires Windows 10 1809 or later"sv;
+      return;
+    }
 
+    auto *raw = static_cast<client_input_raw_t *>(input);
+    const auto pen = raw->pen;  // keep alive for the repeat task below
+    std::lock_guard lock {pen->mutex};
+    if (!raw->pen_enabled) {
+      return;
+    }
 
+    // A cancel for a pen that never existed has nothing to cancel.
+    if (pen_event.eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
+      release_pen_locked(*pen, false);
+      return;
+    }
 
+    if (!pen->device) {
+      BOOST_LOG(info) << "Creating virtual pen input device"sv;
+      pen->device = api.create(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT);
+      if (!pen->device) {
+        // A SYSTEM service may need to join the input desktop before Windows allows this.
+        syncThreadDesktop();
+        pen->device = api.create(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT);
+      }
+      if (!pen->device) {
+        BOOST_LOG(warning) << "Failed to create virtual pen device: "sv << GetLastError();
+        return;
+      }
+    }
 
+    stop_pen_repeat_locked(*pen);
+    pen->last_event = std::chrono::steady_clock::now();
 
+    auto &state = pen->info;
+    state.type = PT_PEN;
+    auto &pen_info = state.penInfo;
+    auto &pointer = pen_info.pointerInfo;
+    pointer.pointerType = PT_PEN;
+    pointer.pointerId = 0;
 
+    // Keep the stream of events well formed even if the client dropped one:
+    // a move or down for a tip that isn't down, or a second down, would be rejected.
+    auto event_type = pen_event.eventType;
+    const bool was_in_contact = (pointer.pointerFlags & POINTER_FLAG_INCONTACT) != 0;
+    if (event_type == LI_TOUCH_EVENT_MOVE && !was_in_contact) {
+      event_type = LI_TOUCH_EVENT_DOWN;
+    } else if (event_type == LI_TOUCH_EVENT_DOWN && was_in_contact) {
+      event_type = LI_TOUCH_EVENT_MOVE;
+    } else if (event_type == LI_TOUCH_EVENT_UP && !was_in_contact) {
+      // Nothing to lift. Stay in range if we were.
+      event_type = pointer.pointerFlags & POINTER_FLAG_INRANGE ? LI_TOUCH_EVENT_HOVER : LI_TOUCH_EVENT_HOVER_LEAVE;
+    }
 
+    if (event_type == LI_TOUCH_EVENT_CANCEL) {
+      // Lift (if down) and cancel, but keep the device for the next stroke.
+      release_pen_locked(*pen, false);
+      return;
+    }
 
+    populate_pen_pointer_info(pointer, touch_port, event_type, pen_event.x, pen_event.y);
 
+    // Windows only supports a single pen button, so send all buttons as the barrel button
+    if (pen_event.penButtons && (pointer.pointerFlags & POINTER_FLAG_INRANGE)) {
+      pen_info.penFlags |= PEN_FLAG_BARREL;
+    } else {
+      pen_info.penFlags &= ~PEN_FLAG_BARREL;
+    }
 
+    switch (pen_event.toolType) {
+      default:
+      case LI_TOOL_TYPE_PEN:
+        pen_info.penFlags &= ~PEN_FLAG_ERASER;
+        break;
+      case LI_TOOL_TYPE_ERASER:
+        pen_info.penFlags |= PEN_FLAG_ERASER;
+        break;
+      case LI_TOOL_TYPE_UNKNOWN:
+        // Leave tool flags alone
+        break;
+    }
 
+    pen_info.penMask = PEN_MASK_NONE;
 
+    // Windows doesn't support hover distance, so only pass pressure when the pen is in contact
+    if ((pointer.pointerFlags & POINTER_FLAG_INCONTACT) && pen_event.pressureOrDistance != 0.0F) {
+      pen_info.penMask |= PEN_MASK_PRESSURE;
+
+      // Convert the 0.0f..1.0f float to the 0..1024 range that Windows uses
+      pen_info.pressure = static_cast<UINT32>(std::clamp(pen_event.pressureOrDistance, 0.0F, 1.0F) * 1024.0F);
+    } else {
+      pen_info.pressure = 0;
+    }
+
+    if (pen_event.rotation != LI_ROT_UNKNOWN) {
+      pen_info.penMask |= PEN_MASK_ROTATION;
+      pen_info.rotation = pen_event.rotation % 360;
+    } else {
+      pen_info.rotation = 0;
+    }
+
+    // We require rotation and tilt to perform the conversion to X and Y tilt angles
+    if (pen_event.tilt != LI_TILT_UNKNOWN && pen_event.rotation != LI_ROT_UNKNOWN) {
+      const auto rotation_rads = static_cast<float>(pen_event.rotation % 360) * (std::numbers::pi_v<float> / 180.0F);
+      const auto tilt_rads = static_cast<float>(pen_event.tilt) * (std::numbers::pi_v<float> / 180.0F);
+      const auto r = std::sin(tilt_rads);
+      const auto z = std::cos(tilt_rads);
+
+      // Convert polar coordinates into X and Y tilt angles
+      pen_info.penMask |= PEN_MASK_TILT_X | PEN_MASK_TILT_Y;
+      pen_info.tiltX = static_cast<INT32>(std::atan2(std::sin(-rotation_rads) * r, z) * 180.0F / std::numbers::pi_v<float>);
+      pen_info.tiltY = static_cast<INT32>(std::atan2(std::cos(-rotation_rads) * r, z) * 180.0F / std::numbers::pi_v<float>);
+    } else {
+      pen_info.tiltX = 0;
+      pen_info.tiltY = 0;
+    }
+
+    if (!inject_pen_locked(*pen)) {
+      BOOST_LOG(warning) << "Failed to inject virtual pen input: "sv << GetLastError();
+      // Don't leave Windows believing a stale state; forget it.
+      pointer.pointerFlags &= ~edge_triggered_pointer_flags;
+      return;
+    }
+
+    // Clear pointer flags that should only remain set for one frame
+    pointer.pointerFlags &= ~edge_triggered_pointer_flags;
+
+    // If the pen is still in range or in contact, refresh it periodically
+    if (pointer.pointerFlags != POINTER_FLAG_NONE) {
+      pen->repeat_task = task_pool.pushDelayed(repeat_pen, pen_repeat_interval, pen, pen->generation).task_id;
+    }
+  }
 
 
   void freeInput(input_raw_t *input) {
@@ -122,14 +511,12 @@ namespace platf {
     // PLANK's product scope excludes gamepad/controller input, so this host
     // must not advertise controller capability to clients (AGENTS.md).
 
-    const auto runtime = virtualhid::create_runtime();
-    if (runtime) {
-      const auto &capabilities = runtime->capabilities();
-      if (capabilities.supports_pen_tablet) {
-        caps |= platform_caps::pen_touch;
-      }
+    // Pen goes through the Win32 synthetic pointer API (Windows 10 1809+), not
+    // through a libvirtualhid tablet; see client_input_raw_t.
+    if (synthetic_pointer_api().available()) {
+      caps |= platform_caps::pen_touch;
     } else {
-      BOOST_LOG(warning) << "Unable to create libvirtualhid runtime for pen capability detection"sv;
+      BOOST_LOG(warning) << "Windows synthetic pointer input is unavailable; not advertising pen support"sv;
     }
 
     // Pointer shape and position are sampled with GetCursorInfo; see

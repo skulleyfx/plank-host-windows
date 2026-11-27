@@ -150,3 +150,21 @@ TEST(PlankPenFeedback, KeepsTheFirstOriginalsAfterACrash) {
   const auto first = pen::keep_first_originals(std::nullopt, fresh, "EXAMPLE\\alice");
   EXPECT_EQ(first.pen_visualization, 32U);
 }
+
+TEST(PlankPenFeedback, CollectsHelperDiagnosticsWithoutTreatingThemAsValues) {
+  const std::string output =
+    "version=2\npen_visualization=35\ngesture_visualization=31\r\n"
+    "note=set gesture visualization to 0 (pointer, uiParam 0) failed: error 87\r\n"
+    "note = second line\n"
+    "other=ignored\n";
+
+  const auto notes = pen::diagnostic_lines(output);
+  ASSERT_EQ(notes.size(), 2U);
+  EXPECT_EQ(notes[0], "set gesture visualization to 0 (pointer, uiParam 0) failed: error 87");
+  EXPECT_EQ(notes[1], "second line");
+
+  const auto saved = pen::parse_saved(output);
+  EXPECT_EQ(saved.pen_visualization, 35U);
+  EXPECT_EQ(saved.gesture_visualization, 31U);
+  EXPECT_TRUE(pen::diagnostic_lines("version=2\n").empty());
+}
