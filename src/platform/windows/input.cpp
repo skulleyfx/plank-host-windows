@@ -21,6 +21,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <numbers>
@@ -154,6 +155,51 @@ namespace platf {
     // back to the pen every 50 ms, so a quiet hover ends after a short while;
     // the next movement brings the pen back in range.
     constexpr auto pen_hover_idle_release = 500ms;  ///< Silence after which a hovering pen leaves range.
+
+    // Windows does not always move its pointer with a hovering synthetic pen
+    // (seen on artist workstations mid-screen, not only over the taskbar):
+    // the pointer stays put while the pen moves on. The cursor shape the
+    // client draws at the pen is then the one under the stale pointer (a hand
+    // over a link), and a side-button right-click lands there too.
+    constexpr LONG pen_pointer_follow_tolerance = 2;  ///< Pixels the pointer may differ from a hovering pen before it is moved there.
+    std::atomic<unsigned> pen_pointer_follow_count {0};  ///< Times the pointer was moved to a hovering pen (for the pen diag line).
+
+    /**
+     * @brief Whether the pointer is too far from where the hovering pen was injected.
+     *
+     * @param cursor Where Windows' pointer is (physical pixels).
+     * @param pen Where the pen was injected (physical pixels).
+     * @return True if either axis differs by more than pen_pointer_follow_tolerance.
+     */
+    bool pointer_lags_pen(const POINT &cursor, const POINT &pen) {
+      return std::abs(cursor.x - pen.x) > pen_pointer_follow_tolerance ||
+             std::abs(cursor.y - pen.y) > pen_pointer_follow_tolerance;
+    }
+
+    /**
+     * @brief Move Windows' pointer to a hovering pen it did not follow.
+     *
+     * Only for hover (never with the tip down, where a pointer jump would
+     * disturb a stroke), and only on a client pen event, never from the
+     * repeat task, so a pen left lying on the tablet cannot pull the mouse.
+     * The pen thread is per-monitor DPI aware, so both are physical pixels.
+     *
+     * @param pen_pixel Where the pen was injected.
+     */
+    void follow_pen_with_pointer(const POINT &pen_pixel) {
+      POINT cursor {};
+      if (!GetCursorPos(&cursor) || !pointer_lags_pen(cursor, pen_pixel)) {
+        return;
+      }
+      if (SetCursorPos(pen_pixel.x, pen_pixel.y)) {
+        pen_pointer_follow_count.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        static std::atomic<int> failures {0};
+        if (failures.fetch_add(1, std::memory_order_relaxed) < 3) {
+          BOOST_LOG(warning) << "PLANK pen: could not move the pointer to the hovering pen: "sv << GetLastError();
+        }
+      }
+    }
 
     // These are edge-triggered pointer state flags that are cleared after each injection.
     constexpr auto edge_triggered_pointer_flags = POINTER_FLAG_DOWN | POINTER_FLAG_UP | POINTER_FLAG_CANCELED | POINTER_FLAG_UPDATE;
@@ -636,6 +682,13 @@ namespace platf {
       return;
     }
 
+    // Hovering: if Windows left its pointer behind, put it under the pen, so
+    // the cursor shape is the one at the pen and a side-button click (below)
+    // lands where the pen is.
+    if (!in_contact && event_type != LI_TOUCH_EVENT_HOVER_LEAVE) {
+      follow_pen_with_pointer(pointer.ptPixelLocation);
+    }
+
     // A tip lift (UP) leaves the pen near the tablet: keep held buttons. Only
     // leaving range (or cancel, handled above) releases them; with the tip
     // down nothing changes, the barrel carries the buttons instead.
@@ -663,7 +716,8 @@ namespace platf {
                         << ", thread dpi awareness was "sv << dpi_awareness_before
                         << ") pointer now "sv << cursor.x << ',' << cursor.y
                         << " buttons 0x"sv << std::hex << static_cast<unsigned>(pen_event.penButtons) << std::dec
-                        << " event "sv << static_cast<unsigned>(event_type);
+                        << " event "sv << static_cast<unsigned>(event_type)
+                        << " pointer moved to pen "sv << pen_pointer_follow_count.load(std::memory_order_relaxed) << " times"sv;
       }
     }
 
