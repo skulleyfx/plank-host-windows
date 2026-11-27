@@ -101,7 +101,46 @@ namespace platf {
 
     // Active pointer interactions sent via InjectSyntheticPointerInput() are cancelled by
     // Windows if not repeated within about a second, so the current state is refreshed.
-    constexpr auto pen_repeat_interval = 50ms;  ///< How often the pen state is re-injected.
+    constexpr auto pen_repeat_interval = 50ms;
+
+    // moonlight-common-c LI_PEN_BUTTON_* (Limelight.h).
+    constexpr std::uint8_t plank_pen_button_primary = 0x01;  ///< Lower side button.
+    constexpr std::uint8_t plank_pen_button_secondary = 0x02;  ///< Upper side button.
+
+    /**
+     * @brief Make this thread per-monitor DPI aware (once).
+     *
+     * The synthetic pen takes physical pixels. The process asks for
+     * per-monitor awareness when the display code starts, but a thread can
+     * carry its own context; pin the pen thread so a scaled monitor never
+     * shrinks or shifts where the pen lands.
+     *
+     * @return The awareness the thread had before (DPI_AWARENESS value, -1 unknown).
+     */
+    int ensure_pen_thread_dpi_aware() {
+      static thread_local int before = -2;
+      if (before != -2) {
+        return before;
+      }
+      before = -1;
+      const auto user32 = GetModuleHandleA("user32.dll");
+      if (!user32) {
+        return before;
+      }
+      using get_ctx_t = DPI_AWARENESS_CONTEXT(WINAPI *)();
+      using get_awareness_t = DPI_AWARENESS(WINAPI *)(DPI_AWARENESS_CONTEXT);
+      using set_ctx_t = DPI_AWARENESS_CONTEXT(WINAPI *)(DPI_AWARENESS_CONTEXT);
+      const auto get_ctx = reinterpret_cast<get_ctx_t>(GetProcAddress(user32, "GetThreadDpiAwarenessContext"));
+      const auto get_awareness = reinterpret_cast<get_awareness_t>(GetProcAddress(user32, "GetAwarenessFromDpiAwarenessContext"));
+      const auto set_ctx = reinterpret_cast<set_ctx_t>(GetProcAddress(user32, "SetThreadDpiAwarenessContext"));
+      if (get_ctx && get_awareness) {
+        before = static_cast<int>(get_awareness(get_ctx()));
+      }
+      if (set_ctx) {
+        set_ctx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+      }
+      return before;
+    }  ///< How often the pen state is re-injected.
 
     // The client only sends pen packets when something changes, so a pen held
     // still on the tablet goes quiet. While the tip is down that is a held
@@ -325,6 +364,7 @@ namespace platf {
      */
     explicit client_input_raw_t(input_t &input):
         virtualhid {input->virtualhid},
+        mouse {input->virtualhid},
         pen {std::make_shared<synthetic_pen_t>()} {}
 
     ~client_input_raw_t() override {
@@ -338,11 +378,42 @@ namespace platf {
       std::lock_guard lock {pen->mutex};
       pen_enabled = enabled;
       if (!enabled) {
+        release_pen_buttons_locked();
         release_pen_locked(*pen, true);
       }
     }
 
+    /**
+     * @brief Send the pen's side buttons as mouse buttons. Holds pen->mutex.
+     *
+     * Windows' synthetic pen has a single barrel button, and Windows only acts
+     * on it with the tip down, so a hovering side-button press did nothing.
+     * The Wacom driver (and so DCV) turns the side buttons into mouse clicks
+     * at the pointer: the lower one right-click, the upper one middle-click.
+     * The pen was injected first, so the pointer is already where the pen is.
+     */
+    void sync_pen_buttons_locked(const std::uint8_t wanted) {
+      static constexpr std::pair<std::uint8_t, int> map[] = {
+        {plank_pen_button_primary, BUTTON_RIGHT},
+        {plank_pen_button_secondary, BUTTON_MIDDLE},
+      };
+      for (const auto &[bit, button] : map) {
+        const bool want = (wanted & bit) != 0;
+        const bool have = (pen_mouse_buttons & bit) != 0;
+        if (want != have) {
+          virtualhid::button_mouse(mouse, button, !want);
+          pen_mouse_buttons ^= bit;
+        }
+      }
+    }
+
+    void release_pen_buttons_locked() {
+      sync_pen_buttons_locked(0);
+    }
+
     virtualhid::client_context_t virtualhid;  ///< libvirtualhid client context (no pen tablet on Windows).
+    virtualhid::input_context_t &mouse;  ///< Shared virtual mouse, for the pen's side buttons.
+    std::uint8_t pen_mouse_buttons {};  ///< Side buttons currently held as mouse buttons. Guarded by pen->mutex.
     std::shared_ptr<synthetic_pen_t> pen;  ///< Windows synthetic pen state, shared with its repeat task.
     bool pen_enabled {true};  ///< Whether the synthetic pen accepts events. Guarded by pen->mutex.
   };
@@ -405,9 +476,12 @@ namespace platf {
 
     // A cancel for a pen that never existed has nothing to cancel.
     if (pen_event.eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
+      raw->release_pen_buttons_locked();
       release_pen_locked(*pen, false);
       return;
     }
+
+    const int dpi_awareness_before = ensure_pen_thread_dpi_aware();
 
     if (!pen->device) {
       BOOST_LOG(info) << "Creating virtual pen input device"sv;
@@ -457,19 +531,24 @@ namespace platf {
 
     if (event_type == LI_TOUCH_EVENT_HOVER_LEAVE && pointer.pointerFlags == POINTER_FLAG_NONE) {
       // Already out of range (for example after a quiet hover); Windows would reject the update.
+      raw->release_pen_buttons_locked();
       return;
     }
 
     if (event_type == LI_TOUCH_EVENT_CANCEL) {
       // Lift (if down) and cancel, but keep the device for the next stroke.
+      raw->release_pen_buttons_locked();
       release_pen_locked(*pen, false);
       return;
     }
 
     populate_pen_pointer_info(pointer, touch_port, event_type, pen_event.x, pen_event.y);
 
-    // Windows only supports a single pen button, so send all buttons as the barrel button
-    if (pen_event.penButtons && (pointer.pointerFlags & POINTER_FLAG_INRANGE)) {
+    // The two side buttons become mouse clicks after the injection below;
+    // only a third button (rare) is left as Windows' single barrel button.
+    const std::uint8_t side_buttons = pen_event.penButtons & (plank_pen_button_primary | plank_pen_button_secondary);
+    const std::uint8_t barrel_buttons = pen_event.penButtons & ~(plank_pen_button_primary | plank_pen_button_secondary);
+    if (barrel_buttons && (pointer.pointerFlags & POINTER_FLAG_INRANGE)) {
       pen_info.penFlags |= PEN_FLAG_BARREL;
     } else {
       pen_info.penFlags &= ~PEN_FLAG_BARREL;
@@ -532,6 +611,30 @@ namespace platf {
         pointer.pointerFlags &= ~POINTER_FLAG_INCONTACT;
       }
       return;
+    }
+
+    raw->sync_pen_buttons_locked((pointer.pointerFlags & POINTER_FLAG_INRANGE) ? side_buttons : 0);
+
+    // PLANK pen diag: where the pen was told to go and where the pointer is,
+    // once a second while the pen is used, to tell a client mapping fault
+    // (input never reaches the edge) from a host one (pixels wrong).
+    {
+      static std::chrono::steady_clock::time_point last_diag {};
+      const auto now = std::chrono::steady_clock::now();
+      if (now - last_diag >= 1s) {
+        last_diag = now;
+        POINT cursor {};
+        GetCursorPos(&cursor);
+        BOOST_LOG(info) << "PLANK pen diag: in "sv << pen_event.x << ',' << pen_event.y
+                        << " -> pixel "sv << pointer.ptPixelLocation.x << ',' << pointer.ptPixelLocation.y
+                        << " (port "sv << touch_port.width << 'x' << touch_port.height << " at "sv << touch_port.offset_x << ',' << touch_port.offset_y
+                        << ", desktop "sv << GetSystemMetrics(SM_XVIRTUALSCREEN) << ',' << GetSystemMetrics(SM_YVIRTUALSCREEN)
+                        << ' ' << GetSystemMetrics(SM_CXVIRTUALSCREEN) << 'x' << GetSystemMetrics(SM_CYVIRTUALSCREEN)
+                        << ", thread dpi awareness was "sv << dpi_awareness_before
+                        << ") pointer now "sv << cursor.x << ',' << cursor.y
+                        << " buttons 0x"sv << std::hex << static_cast<unsigned>(pen_event.penButtons) << std::dec
+                        << " event "sv << static_cast<unsigned>(event_type);
+      }
     }
 
     // Clear pointer flags that should only remain set for one frame
