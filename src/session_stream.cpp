@@ -427,14 +427,14 @@ namespace session_stream {
     }
     config.monitor.bitrate = *exact_target;
     const auto peak_target = *exact_target * config::video.sw.vbv_maxrate_percentage / 100;
+    const auto pacing = plank::bitrate::transport_pacing(*exact_target, peak_target);
 
     auto *plank_transport_endpoint = launch_session->plank_transport_endpoint ?
       static_cast<PlankTransportNativeEndpoint *>(launch_session->plank_transport_endpoint.get()) :
       nullptr;
     if (!plank_transport_endpoint ||
         plank_transport_native_set_video_bitrate(
-          plank_transport_endpoint, static_cast<std::uint32_t>(*exact_target),
-          static_cast<std::uint32_t>(peak_target)
+          plank_transport_endpoint, pacing.rate_kbps, pacing.peak_kbps
         ) != PLANK_TRANSPORT_OK) {
       result.status = PLANK_TRANSPORT_SETUP_STATUS_INTERNAL_ERROR;
       result.message = "Unable to apply the negotiated video transport rate";
@@ -758,12 +758,13 @@ namespace session_stream {
     // Pace the viewer at the controller's ceiling; the encoder is shared.
     const auto ceiling = controller_config.monitor.bitrate;
     const auto peak = ceiling * config::video.sw.vbv_maxrate_percentage / 100;
+    const auto pacing = plank::bitrate::transport_pacing(ceiling, peak);
     auto *endpoint = launch_session->plank_transport_endpoint ?
       static_cast<PlankTransportNativeEndpoint *>(launch_session->plank_transport_endpoint.get()) :
       nullptr;
     if (!endpoint ||
         plank_transport_native_set_video_bitrate(
-          endpoint, static_cast<std::uint32_t>(ceiling), static_cast<std::uint32_t>(peak)
+          endpoint, pacing.rate_kbps, pacing.peak_kbps
         ) != PLANK_TRANSPORT_OK) {
       result.status = PLANK_TRANSPORT_SETUP_STATUS_INTERNAL_ERROR;
       result.message = "Unable to apply the shared video transport rate";

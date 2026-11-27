@@ -1400,15 +1400,15 @@ namespace stream {
       return -1;
     }
     auto *endpoint = static_cast<PlankTransportNativeEndpoint *>(session->plank_transport_endpoint.get());
+    const auto pacing = plank::bitrate::transport_pacing(requested_kbps, peak_kbps);
     const auto rate_result = plank_transport_native_set_video_bitrate(
-      endpoint, static_cast<std::uint32_t>(requested_kbps),
-      static_cast<std::uint32_t>(peak_kbps)
+      endpoint, pacing.rate_kbps, pacing.peak_kbps
     );
     if (rate_result != PLANK_TRANSPORT_OK) {
-      BOOST_LOG(error) << "PLANK transport bitrate update failed with result "sv
-                       << rate_result;
-      session::stop(*session);
-      return -1;
+      // The encoder has already moved to the new target; keep streaming at the
+      // previous pacing budget rather than ending the session over it.
+      BOOST_LOG(warning) << "PLANK transport kept its previous pacing; bitrate update returned "sv
+                         << rate_result << " for "sv << pacing.rate_kbps << " Kbps"sv;
     }
     const std::uint32_t values[] {
       static_cast<std::uint32_t>(requested_kbps),
@@ -1424,9 +1424,15 @@ namespace stream {
     const auto result = encode_result != 0 ? PLANK_TRANSPORT_ERROR_INVALID_ARGUMENT :
       plank_transport_native_data_send(endpoint, packet.data(), packet_size);
     if (result != PLANK_TRANSPORT_OK) {
-      BOOST_LOG(error) << "PlankTransport bitrate acknowledgement failed with result "sv
-                       << result;
-      session::stop(*session);
+      // A full data queue on a lossy link is not a reason to end the session:
+      // the encoder has already changed, and the acknowledgement is advisory.
+      if (result == PLANK_TRANSPORT_ERROR_INVALID_STATE) {
+        BOOST_LOG(error) << "PlankTransport bitrate acknowledgement failed with result "sv
+                         << result;
+        session::stop(*session);
+        return -1;
+      }
+      BOOST_LOG(warning) << "PlankTransport bitrate acknowledgement not queued ("sv << result << ')';
       return -1;
     }
     BOOST_LOG(info) << "Confirmed PLANK encoder target over PlankTransport: requested="sv
