@@ -204,7 +204,7 @@ namespace platf {
 
       // The device belongs to the desktop it was created on in some cases; make a new one.
       api.destroy(pen.device);
-      pen.device = api.create(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT);
+      pen.device = api.create(PT_PEN, 1, POINTER_FEEDBACK_NONE);
       if (pen.device && api.inject(pen.device, &pen.info, 1)) {
         BOOST_LOG(info) << "Recreated the virtual pen input device after the input desktop changed"sv;
         return true;
@@ -491,11 +491,11 @@ namespace platf {
 
     if (!pen->device) {
       BOOST_LOG(info) << "Creating virtual pen input device"sv;
-      pen->device = api.create(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT);
+      pen->device = api.create(PT_PEN, 1, POINTER_FEEDBACK_NONE);
       if (!pen->device) {
         // A SYSTEM service may need to join the input desktop before Windows allows this.
         syncThreadDesktop();
-        pen->device = api.create(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT);
+        pen->device = api.create(PT_PEN, 1, POINTER_FEEDBACK_NONE);
       }
       if (!pen->device) {
         BOOST_LOG(warning) << "Failed to create virtual pen device: "sv << GetLastError();
