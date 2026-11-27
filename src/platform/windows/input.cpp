@@ -177,20 +177,32 @@ namespace platf {
     }
 
     /**
+     * @brief Whether Windows left its pointer behind the previous hover injection.
+     *
+     * Injection is handled asynchronously, so the pointer is checked against
+     * the PREVIOUS hover position (before the new one is injected), not the
+     * one just sent: a healthy pointer has caught up with that by now, a stuck
+     * one has not. Read on the per-monitor DPI aware pen thread, so both are
+     * physical pixels.
+     *
+     * @param last_hover_pixel Where the pen was last injected while hovering.
+     * @return True if the pointer is more than the tolerance away from it.
+     */
+    bool pointer_left_behind(const POINT &last_hover_pixel) {
+      POINT cursor {};
+      return GetCursorPos(&cursor) && pointer_lags_pen(cursor, last_hover_pixel);
+    }
+
+    /**
      * @brief Move Windows' pointer to a hovering pen it did not follow.
      *
      * Only for hover (never with the tip down, where a pointer jump would
      * disturb a stroke), and only on a client pen event, never from the
      * repeat task, so a pen left lying on the tablet cannot pull the mouse.
-     * The pen thread is per-monitor DPI aware, so both are physical pixels.
      *
      * @param pen_pixel Where the pen was injected.
      */
     void follow_pen_with_pointer(const POINT &pen_pixel) {
-      POINT cursor {};
-      if (!GetCursorPos(&cursor) || !pointer_lags_pen(cursor, pen_pixel)) {
-        return;
-      }
       if (SetCursorPos(pen_pixel.x, pen_pixel.y)) {
         pen_pointer_follow_count.fetch_add(1, std::memory_order_relaxed);
       } else {
@@ -594,6 +606,12 @@ namespace platf {
       return;
     }
 
+    // Did Windows follow the previous hover? Checked before this event is
+    // injected (see pointer_left_behind); only meaningful if the pen was
+    // already hovering in range.
+    const bool was_hovering = (pointer.pointerFlags & POINTER_FLAG_INRANGE) && !was_in_contact;
+    const bool pointer_stuck = was_hovering && pointer_left_behind(pointer.ptPixelLocation);
+
     populate_pen_pointer_info(pointer, touch_port, event_type, pen_event.x, pen_event.y);
 
     // Hovering, the two side buttons become mouse clicks (after the
@@ -685,7 +703,7 @@ namespace platf {
     // Hovering: if Windows left its pointer behind, put it under the pen, so
     // the cursor shape is the one at the pen and a side-button click (below)
     // lands where the pen is.
-    if (!in_contact && event_type != LI_TOUCH_EVENT_HOVER_LEAVE) {
+    if (pointer_stuck && !in_contact && event_type != LI_TOUCH_EVENT_HOVER_LEAVE) {
       follow_pen_with_pointer(pointer.ptPixelLocation);
     }
 
