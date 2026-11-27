@@ -569,10 +569,18 @@ namespace platf {
     switch (pen_event.toolType) {
       default:
       case LI_TOOL_TYPE_PEN:
-        pen_info.penFlags &= ~PEN_FLAG_ERASER;
+        pen_info.penFlags &= ~(PEN_FLAG_ERASER | PEN_FLAG_INVERTED);
         break;
       case LI_TOOL_TYPE_ERASER:
-        pen_info.penFlags |= PEN_FLAG_ERASER;
+        // As a real digitizer reports it: inverted whenever the eraser end
+        // is in range, eraser only while it touches. ERASER alone was never
+        // seen as an eraser by Windows apps.
+        pen_info.penFlags |= PEN_FLAG_INVERTED;
+        if (in_contact) {
+          pen_info.penFlags |= PEN_FLAG_ERASER;
+        } else {
+          pen_info.penFlags &= ~PEN_FLAG_ERASER;
+        }
         break;
       case LI_TOOL_TYPE_UNKNOWN:
         // Leave tool flags alone
