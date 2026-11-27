@@ -43,6 +43,10 @@ extern "C" {
 #include "thread_safe.h"
 #include "utility.h"
 
+#ifdef _WIN32
+  #include "session/pen_feedback.h"
+#endif
+
 #ifdef PLANK_TRANSPORT
   #include <plank_transport.h>
   #include <plank_transport_control.h>
@@ -2640,6 +2644,11 @@ namespace stream {
       plank::auth::touch_resume_ticket(session.authenticated_account, session.authenticated_peer);
 #endif
 
+#ifdef _WIN32
+      // Puts the artist's pen feedback back once no controlling stream is left.
+      plank::pen_feedback::stream_ended(session.role);
+#endif
+
       // If this is the last session, invoke the platform callbacks
       if (--running_sessions == 0) {
         bool revert_display_config {config::video.dd.config_revert_on_disconnect};
@@ -2684,6 +2693,9 @@ namespace stream {
       }
 
       session.input = input::alloc(session.mail, session.input_session_id, session.input_connection_id);
+#ifdef _WIN32
+      const bool has_pen = input::pen_device_present(session.input);
+#endif
 
       session.broadcast_ref = broadcast.ref();
       if (!session.broadcast_ref) {
@@ -2717,6 +2729,11 @@ namespace stream {
       if (++running_sessions == 1) {
         platf::streaming_will_start();
       }
+#ifdef _WIN32
+      // Windows Ink draws a ripple and a press-and-hold ring on the artist's
+      // desktop for the virtual pen; turn that off while this stream runs.
+      plank::pen_feedback::stream_started(session.role, has_pen);
+#endif
 
       return 0;
     }

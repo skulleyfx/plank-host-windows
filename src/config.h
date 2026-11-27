@@ -255,6 +255,7 @@ namespace config {
 
     bool high_resolution_scrolling;  ///< Enable high-resolution mouse-wheel events.
     bool clipboard_text;  ///< Share plain-text clipboard contents with the client. Default true.
+    bool pen_feedback_suppression;  ///< Windows: turn pen ripples and press-and-hold off for the console user while streaming. Default true.
   };
 
   namespace flag {

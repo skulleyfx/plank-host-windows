@@ -31,6 +31,7 @@
 #ifdef _WIN32
   #include "platform/windows/ndi_output.h"
   #include "session/display_arrange.h"
+  #include "session/pen_feedback.h"
 #endif
 
 #ifdef PLANK_TRANSPORT
@@ -171,6 +172,12 @@ int main(int argc, char *argv[]) {
   SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
 
   setlocale(LC_ALL, "C");
+
+  // The host starts itself in the signed-in user's session to change that
+  // user's pen feedback; do only that, before any host state is touched.
+  if (argc >= 2 && argv[1] == plank::pen_feedback::helper_argument) {
+    return plank::pen_feedback::helper_main(argc - 2, argv + 2);
+  }
 #endif
 
 #pragma GCC diagnostic push
@@ -395,6 +402,8 @@ int main(int argc, char *argv[]) {
   // A host that died during a two-screen session leaves the workstation's
   // displays rearranged. Put them back before anyone sits down at it.
   plank::display_arrange::restore_saved_layout_if_any();
+  // Likewise the artist's pen feedback, turned off for a stream that never ended.
+  plank::pen_feedback::restore_saved_if_any();
   // Record what this workstation has, so a black picture or a refused layout
   // can be told apart from a missing display emulator without anyone walking
   // to the machine. Only a layout change logged this before, which is exactly
@@ -467,6 +476,8 @@ int main(int argc, char *argv[]) {
   task_pool.join();
 
 #ifdef _WIN32
+  plank::pen_feedback::restore_before_exit();
+
   // Restore global NVIDIA control panel settings
   if (nvprefs_instance.owning_undo_file() && nvprefs_instance.load()) {
     nvprefs_instance.restore_global_profile();

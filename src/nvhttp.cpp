@@ -1216,7 +1216,7 @@ namespace nvhttp {
   /**
    * @brief Publish only the primary output when the client cannot use two screens.
    *
-   * Clients without the Windows two-screen capability (Alan's Mac and Linux
+   * Clients without the Windows two-screen capability (older Mac and Linux
    * clients) lay out every published output, but a Windows host captures only
    * one output for them, so with two monitors they size the stream and map the
    * mouse for both and get one shrunk into it. In the default auto mode a

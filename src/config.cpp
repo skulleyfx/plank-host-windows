@@ -876,6 +876,7 @@ namespace config {
     true,  // always send scancodes
     true,  // high resolution scrolling
     true,  // clipboard text sharing
+    true,  // pen_feedback_suppression: no Windows Ink circles on the workstation while streaming
   };
 
   /**
@@ -1620,6 +1621,7 @@ namespace config {
     int_between_f(vars, "shared_screen_max_viewers", plank_auth.shared_screen_max_viewers, {1, 8});
 
     bool_f(vars, "clipboard_text", input.clipboard_text);
+    bool_f(vars, "pen_feedback_suppression", input.pen_feedback_suppression);
 
     string_f(vars, "audio_sink", audio.sink);
 

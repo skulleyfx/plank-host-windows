@@ -1071,6 +1071,53 @@ namespace platf {
     }
   }
 
+  std::optional<DWORD> run_hidden_as_console_user(const std::string &cmd, std::string &output, std::chrono::milliseconds timeout) {
+    output.clear();
+
+    // The child writes through an inherited handle, so the file can live in
+    // the host's own state folder, which the user cannot open.
+    const auto output_path = appdata() / (L"helper-" + std::to_wstring(GetCurrentThreadId()) + L".out");
+    FILE *file = _wfopen(output_path.c_str(), L"w+b");
+    if (file == nullptr) {
+      BOOST_LOG(warning) << "Couldn't create the helper output file "sv << output_path.string();
+      return std::nullopt;
+    }
+    auto close_file = util::fail_guard([file, &output_path]() {
+      fclose(file);
+      std::error_code error;
+      std::filesystem::remove(output_path, error);
+    });
+
+    boost::process::v1::environment _env = boost::this_process::environment();
+    auto working_dir = boost::filesystem::path();
+    std::error_code ec;
+    auto child = run_command(false, false, cmd, working_dir, _env, file, ec, nullptr);
+    if (ec) {
+      BOOST_LOG(warning) << "Couldn't start ["sv << cmd << "] as the console user: "sv << ec.message();
+      return std::nullopt;
+    }
+
+    const HANDLE process = child.native_handle();
+    if (WaitForSingleObject(process, static_cast<DWORD>(timeout.count())) != WAIT_OBJECT_0) {
+      BOOST_LOG(warning) << '[' << cmd << "] did not finish within "sv << timeout.count() << " ms"sv;
+      TerminateProcess(process, 1);
+      WaitForSingleObject(process, 1000);
+      child.detach();
+      return std::nullopt;
+    }
+    DWORD exit_code = 1;
+    GetExitCodeProcess(process, &exit_code);
+    child.detach();
+
+    fflush(file);
+    rewind(file);
+    char buffer[512];
+    for (std::size_t read = 0; (read = fread(buffer, 1, sizeof(buffer), file)) > 0 && output.size() < 64 * 1024;) {
+      output.append(buffer, read);
+    }
+    return exit_code;
+  }
+
   void adjust_thread_priority(thread_priority_e priority) {
     int win32_priority;
 

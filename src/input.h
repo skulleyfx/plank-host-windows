@@ -78,6 +78,14 @@ namespace input {
    */
   std::shared_ptr<input_t> alloc(safe::mail_t mail, std::string session_id, std::uint64_t &connection_id);
 
+  /**
+   * @brief Whether the stream's input exposes a pen digitizer to the host desktop.
+   *
+   * @param input Shared stream input state.
+   * @return True when the normalized pen tablet or an exact raw HID tablet exists.
+   */
+  bool pen_device_present(const std::shared_ptr<input_t> &input);
+
 #ifdef SUNSHINE_TESTS
   namespace testing {
     /**

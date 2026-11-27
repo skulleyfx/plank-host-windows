@@ -7,6 +7,7 @@
 // standard includes
 #include <chrono>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -52,4 +53,17 @@ namespace platf {
    * @return true if version info was successfully extracted, false otherwise.
    */
   bool getFileVersionInfo(const std::filesystem::path &file_path, std::string &version_str);
+
+  /**
+   * @brief Run a command without a window as the user signed in at the console, and capture its output.
+   *
+   * Uses the same token and launch path as application launches, so a host
+   * running as SYSTEM starts the command in the console user's own session.
+   *
+   * @param cmd Command line; the executable path should be quoted.
+   * @param output Receives what the command wrote to stdout and stderr.
+   * @param timeout How long to wait before the command is killed.
+   * @return The exit code, or no value when the command could not start or did not finish in time.
+   */
+  std::optional<DWORD> run_hidden_as_console_user(const std::string &cmd, std::string &output, std::chrono::milliseconds timeout);
 }  // namespace platf

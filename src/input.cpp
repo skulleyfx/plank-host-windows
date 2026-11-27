@@ -1633,6 +1633,12 @@ namespace input {
     return input;
   }
 
+  bool pen_device_present(const std::shared_ptr<input_t> &input) {
+    // Read once as the stream starts. The input task swaps the normalized pen
+    // for an exact raw HID tablet later on, and either one is a pen digitizer.
+    return input && (input->raw_hid_owns_tablet || platf::normalized_pen_enabled(input->client_context.get()));
+  }
+
 #ifdef SUNSHINE_TESTS
   namespace testing {
     void set_platform_input(platf::input_t input) {

@@ -139,6 +139,7 @@ TEST(ConfigConsistencyTest, RuntimeOptionsMatchPlankProductPolicy) {
     "nvenc_twopass",
     "nvenc_vbv_increase",
     "one_screen",
+    "pen_feedback_suppression",
     "ping_timeout",
     "pkey",
     "port",

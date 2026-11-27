@@ -203,6 +203,18 @@ Milliseconds before a held remote key begins repeating. Default: `500`.
 
 Remote key-repeat events per second. Default: approximately `24.9`.
 
+### pen_feedback_suppression
+
+Windows hosts only. The workstation sees PLANK's virtual pen as a real pen
+digitizer, so Windows Ink draws a ripple on every pen tap and a "press and hold
+for right-click" ring on the artist's desktop. While a controlling stream with a
+pen is running, the host turns pen visual feedback off for the user signed in at
+the console, and turns pen press-and-hold off (Windows applies that part from the
+user's next sign-in). The user's own settings come back when the last controlling
+stream ends; if the host stopped mid-stream they come back at the next host start
+(saved in `C:\ProgramData\PLANK\pen-feedback.state`). Shared screen viewers never
+change these settings. Accepted values: `on` or `off`. Default: `on`.
+
 Keyboard, mouse, high-resolution scrolling, and native scancodes are mandatory
 PLANK behaviors and are not configurable.
 
@@ -225,7 +237,7 @@ selection.
 ### one_screen
 
 How a host with two or more monitors serves clients that cannot show our two-screen
-mode (Alan's Mac and Linux clients, and Windows clients older than 1.0.103.41).
+mode (older Mac and Linux clients, and Windows clients older than 1.0.103.41).
 `auto` (recommended) gives those clients just the primary monitor, so the picture
 and the mouse line up; current Windows clients still get both screens. `always`
 gives every client just the primary monitor. `never` turns the automatic choice
