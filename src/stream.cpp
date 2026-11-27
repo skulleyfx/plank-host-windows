@@ -172,6 +172,7 @@ namespace stream {
     std::uint32_t clipboard_generation {};  ///< Host clipboard change counter last seen by this stream.
     std::chrono::steady_clock::time_point clipboard_next_poll {};  ///< When to look at the host clipboard again.
     std::shared_ptr<void> plank_transport_endpoint;  ///< Native QUIC data-plane lifetime.
+    std::atomic<std::uint32_t> plank_peer_protocol {0};  ///< 0 unknown, 1 kymux (legacy), 2 plank-native/2; see refresh_plank_peer_protocol().
 
     /// Congestion-driven bitrate control. The configured bitrate is the
     /// ceiling; the target is lowered under loss and recovers when the link
@@ -768,9 +769,53 @@ namespace stream {
   }
 #endif
 
+#ifdef PLANK_TRANSPORT
+  constexpr std::uint32_t plank_peer_protocol_kymux = 1;
+  constexpr std::uint32_t plank_peer_protocol_native_v2 = 2;
+
+  /**
+   * @brief Read the protocol the transport negotiated with the peer, once known.
+   *
+   * The native endpoint records it when it accepts the client, before it
+   * becomes READY. The first time it is known it is logged and cached on the
+   * session. plank-native/2 peers (PLANK 1.1+/1.4.15 clients) disconnect on
+   * any event type outside 2..5, so HDR mode and our own extension events are
+   * sent to legacy peers only.
+   *
+   * @return 0 while unknown, else 1 (kymux, legacy) or 2 (plank-native/2).
+   */
+  std::uint32_t refresh_plank_peer_protocol(session_t *session) {
+    if (!session || !session->plank_transport_endpoint) {
+      return 0;
+    }
+    if (const auto known = session->plank_peer_protocol.load(std::memory_order_acquire); known != 0) {
+      return known;
+    }
+    std::uint32_t protocol = 0;
+    auto *endpoint = static_cast<PlankTransportNativeEndpoint *>(session->plank_transport_endpoint.get());
+    if (plank_transport_native_endpoint_peer_protocol(endpoint, &protocol) != PLANK_TRANSPORT_OK || protocol == 0) {
+      return 0;
+    }
+    session->plank_peer_protocol.store(protocol, std::memory_order_release);
+    BOOST_LOG(info) << "PLANK peer protocol: "sv
+                    << (protocol == plank_peer_protocol_native_v2 ? "plank-native/2"sv : "kymux (legacy)"sv);
+    return protocol;
+  }
+
+  /// True for peers that only understand event types 2..5 (an older client).
+  bool plank_peer_is_native_v2(session_t *session) {
+    return refresh_plank_peer_protocol(session) == plank_peer_protocol_native_v2;
+  }
+#endif
+
   int send_hdr_mode(session_t *session, video::hdr_info_t hdr_info) {
 #ifdef PLANK_TRANSPORT
     if (!session->plank_transport_endpoint) {
+      return -1;
+    }
+    if (plank_peer_is_native_v2(session)) {
+      // Event type 1 is reserved by PLANK 1.1+/1.4.15 clients, which end the
+      // session on it. Their HDR state comes from the video stream itself.
       return -1;
     }
     std::array<std::uint8_t, PLANK_TRANSPORT_EVENT_HDR_MODE_SIZE> payload {};
@@ -1761,6 +1806,7 @@ namespace stream {
 
           auto session = *pos;
 #ifdef PLANK_TRANSPORT
+          refresh_plank_peer_protocol(session);
           drain_plank_transport_control(session, *control_packet);
 #endif
           if (session->state.load(std::memory_order_acquire) == session::state_e::STOPPING) {
@@ -1801,6 +1847,9 @@ namespace stream {
             }
             for (const auto &message : outbox) {
 #ifdef PLANK_TRANSPORT
+              if (plank_peer_is_native_v2(session)) {
+                continue;  // event type 6 is ours; 1.4.15 clients reject it
+              }
               if (send_plank_transport_event(
                     session, shared_messages::event_type,
                     reinterpret_cast<const std::uint8_t *>(message.data()), message.size()
