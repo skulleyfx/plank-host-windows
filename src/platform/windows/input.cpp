@@ -101,7 +101,7 @@ namespace platf {
 
     // Active pointer interactions sent via InjectSyntheticPointerInput() are cancelled by
     // Windows if not repeated within about a second, so the current state is refreshed.
-    constexpr auto pen_repeat_interval = 50ms;
+    constexpr auto pen_repeat_interval = 50ms;  ///< How often the pen state is re-injected.
 
     // moonlight-common-c LI_PEN_BUTTON_* (Limelight.h).
     constexpr std::uint8_t plank_pen_button_primary = 0x01;  ///< Lower side button.
@@ -140,7 +140,7 @@ namespace platf {
         set_ctx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
       }
       return before;
-    }  ///< How often the pen state is re-injected.
+    }
 
     // The client only sends pen packets when something changes, so a pen held
     // still on the tablet goes quiet. While the tip is down that is a held
@@ -368,6 +368,12 @@ namespace platf {
         pen {std::make_shared<synthetic_pen_t>()} {}
 
     ~client_input_raw_t() override {
+      {
+        // The shared mouse may already be gone at shutdown; a disconnect
+        // released the buttons earlier (input::reset sends CANCEL_ALL).
+        std::lock_guard lock {pen->mutex};
+        pen_mouse_buttons = 0;
+      }
       set_pen_enabled(false);
     }
 
@@ -544,10 +550,16 @@ namespace platf {
 
     populate_pen_pointer_info(pointer, touch_port, event_type, pen_event.x, pen_event.y);
 
-    // The two side buttons become mouse clicks after the injection below;
-    // only a third button (rare) is left as Windows' single barrel button.
+    // Hovering, the two side buttons become mouse clicks (after the
+    // injection below), as the Wacom driver does. With the tip down they stay
+    // Windows' barrel button (barrel-drag, Ink apps), unless a side button
+    // already holds a mouse button from the hover. A third button is always
+    // the barrel.
     const std::uint8_t side_buttons = pen_event.penButtons & (plank_pen_button_primary | plank_pen_button_secondary);
-    const std::uint8_t barrel_buttons = pen_event.penButtons & ~(plank_pen_button_primary | plank_pen_button_secondary);
+    const bool in_contact = (pointer.pointerFlags & POINTER_FLAG_INCONTACT) != 0;
+    const std::uint8_t barrel_buttons = in_contact ?
+                                          (raw->pen_mouse_buttons ? std::uint8_t(pen_event.penButtons & ~side_buttons) : pen_event.penButtons) :
+                                          std::uint8_t(pen_event.penButtons & ~side_buttons);
     if (barrel_buttons && (pointer.pointerFlags & POINTER_FLAG_INRANGE)) {
       pen_info.penFlags |= PEN_FLAG_BARREL;
     } else {
@@ -604,6 +616,9 @@ namespace platf {
 
     if (!inject_pen_locked(*pen)) {
       BOOST_LOG(warning) << "Failed to inject virtual pen input: "sv << GetLastError();
+      if (event_type == LI_TOUCH_EVENT_HOVER_LEAVE) {
+        raw->release_pen_buttons_locked();
+      }
       pointer.pointerFlags &= ~edge_triggered_pointer_flags;
       if (event_type == LI_TOUCH_EVENT_DOWN) {
         // Windows never saw the tip go down, so the next move must press it
@@ -613,7 +628,14 @@ namespace platf {
       return;
     }
 
-    raw->sync_pen_buttons_locked((pointer.pointerFlags & POINTER_FLAG_INRANGE) ? side_buttons : 0);
+    // A tip lift (UP) leaves the pen near the tablet: keep held buttons. Only
+    // leaving range (or cancel, handled above) releases them; with the tip
+    // down nothing changes, the barrel carries the buttons instead.
+    if (event_type == LI_TOUCH_EVENT_HOVER_LEAVE) {
+      raw->release_pen_buttons_locked();
+    } else if (!in_contact && event_type != LI_TOUCH_EVENT_UP) {
+      raw->sync_pen_buttons_locked(side_buttons);
+    }
 
     // PLANK pen diag: where the pen was told to go and where the pointer is,
     // once a second while the pen is used, to tell a client mapping fault
