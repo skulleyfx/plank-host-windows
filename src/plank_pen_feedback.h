@@ -30,8 +30,11 @@
 #include "src/plank_shared_screen.h"
 
 namespace plank::pen_feedback {
-  /// PENVISUALIZATION_TAP | PENVISUALIZATION_DOUBLETAP; PENVISUALIZATION_CURSOR is kept.
-  constexpr std::uint32_t pen_visualization_feedback_bits = 0x1 | 0x2;
+  /// PENVISUALIZATION_TAP | PENVISUALIZATION_DOUBLETAP | PENVISUALIZATION_CURSOR.
+  /// The pen cursor goes too: Windows swaps the pointer for a small dot while
+  /// a pen hovers, the host sends that shape on, and the artist saw a dot
+  /// instead of the application's cursor. The client draws the pen's cursor.
+  constexpr std::uint32_t pen_visualization_feedback_bits = 0x1 | 0x2 | 0x20;
 
   /// GESTUREVISUALIZATION_TAP | DOUBLETAP | PRESSANDTAP | PRESSANDHOLD | RIGHTTAP.
   constexpr std::uint32_t gesture_visualization_feedback_bits = 0x1 | 0x2 | 0x4 | 0x8 | 0x10;

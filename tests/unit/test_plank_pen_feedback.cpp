@@ -60,9 +60,9 @@ TEST(PlankPenFeedback, ALaterControllerWithAPenStillSuppresses) {
 
 TEST(PlankPenFeedback, ClearsOnlyTheFeedbackBits) {
   // PENVISUALIZATION_ON = TAP | DOUBLETAP | CURSOR; the cursor stays.
-  EXPECT_EQ(pen::suppressed_pen_visualization(0x23U), 0x20U);
+  EXPECT_EQ(pen::suppressed_pen_visualization(0x23U), 0x0U);
   EXPECT_EQ(pen::suppressed_pen_visualization(0x0U), 0x0U);
-  EXPECT_EQ(pen::suppressed_pen_visualization(0xFFFFFFFFU), 0xFFFFFFFCU);
+  EXPECT_EQ(pen::suppressed_pen_visualization(0xFFFFFFFFU), 0xFFFFFFDCU);
   // GESTUREVISUALIZATION_ON is all five bits.
   EXPECT_EQ(pen::suppressed_gesture_visualization(0x1FU), 0x0U);
   EXPECT_EQ(pen::suppressed_gesture_visualization(0xFFU), 0xE0U);
@@ -139,7 +139,7 @@ TEST(PlankPenFeedback, KeepsTheFirstOriginalsAfterACrash) {
   pending.account = "EXAMPLE\\alice";
   pending.pen_visualization = 35;  // read before PLANK changed it
   pen::saved_t fresh;
-  fresh.pen_visualization = 32;  // PLANK's own suppressed value, left by the crash
+  fresh.pen_visualization = 0;  // PLANK's own suppressed value, left by the crash
   fresh.gesture_visualization = 31;  // not saved before, so the fresh read is the original
 
   const auto merged = pen::keep_first_originals(pending, fresh, "EXAMPLE\\alice");
