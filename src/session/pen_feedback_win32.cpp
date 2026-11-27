@@ -305,6 +305,39 @@ namespace plank::pen_feedback {
     }
 
     /**
+     * @brief Put the SYSTEM and Administrators only, non-inheriting DACL back on an existing state folder.
+     */
+    void relock_state_folder(const std::filesystem::path &folder, PSECURITY_DESCRIPTOR descriptor) {
+      BOOL present = FALSE;
+      BOOL defaulted = FALSE;
+      PACL dacl = nullptr;
+      if (!GetSecurityDescriptorDacl(descriptor, &present, &dacl, &defaulted) || !present || dacl == nullptr) {
+        return;
+      }
+      const HANDLE handle = CreateFileW(folder.c_str(), READ_CONTROL | WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+      if (handle == INVALID_HANDLE_VALUE) {
+        return;
+      }
+      auto close_handle = util::fail_guard([handle]() {
+        CloseHandle(handle);
+      });
+      BY_HANDLE_FILE_INFORMATION information {};
+      if (!GetFileInformationByHandle(handle, &information) ||
+          (information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+          (information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return;
+      }
+      const auto status = SetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                          nullptr, nullptr, dacl, nullptr);
+      if (status == ERROR_SUCCESS) {
+        BOOST_LOG(info) << "Restored SYSTEM and Administrators only access on "sv << folder.string();
+      } else {
+        BOOST_LOG(warning) << "Couldn't restore the access rules on "sv << folder.string() << " (error "sv << status << ')';
+      }
+    }
+
+    /**
      * @brief Create the state folder for SYSTEM and Administrators only, then check it.
      *
      * %ProgramData% lets ordinary users add files to the folders under it, so
@@ -316,6 +349,13 @@ namespace plank::pen_feedback {
       if (ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &descriptor, nullptr)) {
         SECURITY_ATTRIBUTES security {sizeof(security), descriptor, FALSE};
         CreateDirectoryW(folder.c_str(), &security);
+        if (!folder_is_protected(folder)) {
+          // An installer or a recursive permission reset can leave the folder
+          // inheriting from %ProgramData%\PLANK. Lock it down again through a
+          // handle opened on the folder itself, so a link put in its place is
+          // never followed.
+          relock_state_folder(folder, descriptor);
+        }
         LocalFree(descriptor);
       }
       return folder_is_protected(folder);
