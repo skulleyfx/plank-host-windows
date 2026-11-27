@@ -1071,51 +1071,119 @@ namespace platf {
     }
   }
 
-  std::optional<DWORD> run_hidden_as_console_user(const std::string &cmd, std::string &output, std::chrono::milliseconds timeout) {
-    output.clear();
+  hidden_run_t run_hidden_in_session(DWORD session_id, const std::string &cmd, std::chrono::milliseconds timeout) {
+    hidden_run_t result;
 
-    // The child writes through an inherited handle, so the file can live in
-    // the host's own state folder, which the user cannot open.
-    const auto output_path = appdata() / (L"helper-" + std::to_wstring(GetCurrentThreadId()) + L".out");
-    FILE *file = _wfopen(output_path.c_str(), L"w+b");
-    if (file == nullptr) {
-      BOOST_LOG(warning) << "Couldn't create the helper output file "sv << output_path.string();
-      return std::nullopt;
+    // The child's stdout is an anonymous pipe: nothing touches the disk, and
+    // only the write end, through the handle list, reaches the child.
+    HANDLE read_end = nullptr;
+    HANDLE write_end = nullptr;
+    if (!CreatePipe(&read_end, &write_end, nullptr, 64 * 1024)) {
+      BOOST_LOG(warning) << "Couldn't create the helper output pipe: "sv << GetLastError();
+      return result;
     }
-    auto close_file = util::fail_guard([file, &output_path]() {
-      fclose(file);
-      std::error_code error;
-      std::filesystem::remove(output_path, error);
+    auto close_pipe = util::fail_guard([&]() {
+      CloseHandle(read_end);
+      if (write_end) {
+        CloseHandle(write_end);
+      }
     });
 
-    boost::process::v1::environment _env = boost::this_process::environment();
-    auto working_dir = boost::filesystem::path();
-    std::error_code ec;
-    auto child = run_command(false, false, cmd, working_dir, _env, file, ec, nullptr);
-    if (ec) {
-      BOOST_LOG(warning) << "Couldn't start ["sv << cmd << "] as the console user: "sv << ec.message();
-      return std::nullopt;
+    HANDLE user_token = nullptr;
+    if (is_running_as_system()) {
+      // The caller chose the session, and named its user from the same id.
+      if (!WTSQueryUserToken(session_id, &user_token)) {
+        BOOST_LOG(warning) << "Couldn't get the token of the user in session "sv << session_id << ": "sv << GetLastError();
+        return result;
+      }
+    }
+    auto close_token = util::fail_guard([user_token]() {
+      if (user_token) {
+        CloseHandle(user_token);
+      }
+    });
+
+    LPVOID environment = nullptr;
+    if (user_token && !CreateEnvironmentBlock(&environment, user_token, FALSE)) {
+      environment = nullptr;
+    }
+    auto free_environment = util::fail_guard([environment]() {
+      if (environment) {
+        DestroyEnvironmentBlock(environment);
+      }
+    });
+
+    auto attributes = allocate_proc_thread_attr_list(1);
+    if (attributes == nullptr) {
+      return result;
+    }
+    auto free_attributes = util::fail_guard([attributes]() {
+      free_proc_thread_attr_list(attributes);
+    });
+
+    STARTUPINFOEXW startup_info {};
+    startup_info.StartupInfo.cb = sizeof(startup_info);
+    startup_info.StartupInfo.lpDesktop = const_cast<LPWSTR>(L"winsta0\\default");
+    startup_info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup_info.StartupInfo.hStdInput = nullptr;
+    startup_info.StartupInfo.hStdOutput = write_end;
+    startup_info.StartupInfo.hStdError = write_end;
+    startup_info.lpAttributeList = attributes;
+    // The value must stay valid for the attribute list's life, so point into STARTUPINFO.
+    if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &startup_info.StartupInfo.hStdOutput, sizeof(HANDLE), nullptr, nullptr) ||
+        !SetHandleInformation(write_end, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) {
+      BOOST_LOG(warning) << "Couldn't prepare the helper's output handle: "sv << GetLastError();
+      return result;
     }
 
-    const HANDLE process = child.native_handle();
-    if (WaitForSingleObject(process, static_cast<DWORD>(timeout.count())) != WAIT_OBJECT_0) {
+    std::wstring command = utf_utils::from_utf8(cmd);
+    command.push_back(L'\0');
+    const DWORD creation_flags = CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
+    PROCESS_INFORMATION process_info {};
+    BOOL created = FALSE;
+    DWORD launch_error = 0;
+    if (user_token) {
+      // Access checks on the executable are made against the user, as for application launches.
+      impersonate_current_user(user_token, [&]() {
+        created = CreateProcessAsUserW(user_token, nullptr, command.data(), nullptr, nullptr, TRUE, creation_flags, environment, nullptr, &startup_info.StartupInfo, &process_info);
+        launch_error = GetLastError();
+      });
+    } else {
+      created = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, creation_flags & ~CREATE_UNICODE_ENVIRONMENT, nullptr, nullptr, &startup_info.StartupInfo, &process_info);
+      launch_error = GetLastError();
+    }
+    // Only the child may hold the write end, so the pipe reports end-of-data when it exits.
+    CloseHandle(write_end);
+    write_end = nullptr;
+    if (!created) {
+      BOOST_LOG(warning) << "Couldn't start ["sv << cmd << "] in session "sv << session_id << ": "sv << launch_error;
+      return result;
+    }
+    CloseHandle(process_info.hThread);
+    auto close_process = util::fail_guard([&]() {
+      CloseHandle(process_info.hProcess);
+    });
+    result.started = true;
+
+    if (WaitForSingleObject(process_info.hProcess, static_cast<DWORD>(timeout.count())) == WAIT_OBJECT_0) {
+      result.finished = GetExitCodeProcess(process_info.hProcess, &result.exit_code) != FALSE;
+    } else {
       BOOST_LOG(warning) << '[' << cmd << "] did not finish within "sv << timeout.count() << " ms"sv;
-      TerminateProcess(process, 1);
-      WaitForSingleObject(process, 1000);
-      child.detach();
-      return std::nullopt;
+      TerminateProcess(process_info.hProcess, 1);
+      WaitForSingleObject(process_info.hProcess, 1000);
     }
-    DWORD exit_code = 1;
-    GetExitCodeProcess(process, &exit_code);
-    child.detach();
 
-    fflush(file);
-    rewind(file);
+    // Whatever the child printed, even if it was killed. Only what is already
+    // in the pipe is read, so a stray copy of the write end cannot hang us.
     char buffer[512];
-    for (std::size_t read = 0; (read = fread(buffer, 1, sizeof(buffer), file)) > 0 && output.size() < 64 * 1024;) {
-      output.append(buffer, read);
+    for (DWORD available = 0; PeekNamedPipe(read_end, nullptr, 0, nullptr, &available, nullptr) && available > 0 && result.output.size() < 64 * 1024;) {
+      DWORD read = 0;
+      if (!ReadFile(read_end, buffer, std::min<DWORD>(available, sizeof(buffer)), &read, nullptr) || read == 0) {
+        break;
+      }
+      result.output.append(buffer, read);
     }
-    return exit_code;
+    return result;
   }
 
   void adjust_thread_priority(thread_priority_e priority) {

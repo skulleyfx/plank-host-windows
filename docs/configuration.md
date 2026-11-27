@@ -208,12 +208,14 @@ Remote key-repeat events per second. Default: approximately `24.9`.
 Windows hosts only. The workstation sees PLANK's virtual pen as a real pen
 digitizer, so Windows Ink draws a ripple on every pen tap and a "press and hold
 for right-click" ring on the artist's desktop. While a controlling stream with a
-pen is running, the host turns pen visual feedback off for the user signed in at
-the console, and turns pen press-and-hold off (Windows applies that part from the
-user's next sign-in). The user's own settings come back when the last controlling
-stream ends; if the host stopped mid-stream they come back at the next host start
-(saved in `C:\ProgramData\PLANK\pen-feedback.state`). Shared screen viewers never
-change these settings. Accepted values: `on` or `off`. Default: `on`.
+pen is running, the host clears the tap and press-and-hold bits of the pen and
+gesture visualization settings of the user signed in at the console; the pen
+cursor stays. The change applies at once and lasts only for that sign-in. The
+user's own settings come back when the last controlling stream ends; if the host
+stopped mid-stream they come back at the next host start (saved in
+`C:\ProgramData\PLANK\pen-feedback`, which must be writable only by SYSTEM and
+Administrators, or the feature stays off). Shared screen viewers never change
+these settings. Accepted values: `on` or `off`. Default: `on`.
 
 Keyboard, mouse, high-resolution scrolling, and native scancodes are mandatory
 PLANK behaviors and are not configurable.

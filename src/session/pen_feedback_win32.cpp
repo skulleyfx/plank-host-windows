@@ -2,33 +2,38 @@
  * @file src/session/pen_feedback_win32.cpp
  * @brief Turn Windows pen feedback off for the console user during a stream.
  *
- * Two settings draw the circles artists see on every pen click:
+ * Two SystemParametersInfo settings may draw the circles artists see on pen
+ * clicks, and both are cleared only of their tap and hold bits:
  *
- * - Pen visualization (SPI_SETPENVISUALIZATION), the ripple on a tap. It is
- *   changed without SPIF_UPDATEINIFILE, so it applies at once and only to this
- *   sign-in: signing out always brings the user's own value back, even if the
- *   host died before restoring it.
- * - Wisp HoldMode (HKCU\Software\Microsoft\Wisp\Pen\SysEventParameters), the
- *   press-and-hold right-click ring. Windows reads it when the user signs in,
- *   so the change shows from the next sign-in; it is a registry value and does
- *   persist, which is why the old value is written down and put back.
+ * - Pen visualization: the ripple on a tap and double tap. The cursor bit stays.
+ * - Gesture visualization: tap, double tap, press-and-tap, press-and-hold and
+ *   right-tap feedback. Which of the two removes the press-and-hold ring is to
+ *   be confirmed on a workstation.
+ *
+ * They are changed without SPIF_UPDATEINIFILE, so the change applies at once
+ * and lasts only for this sign-in: signing out always brings the user's own
+ * values back, even if the host died before restoring them.
  *
  * Both are per-user settings in the user's own session, which a SYSTEM service
- * in session 0 cannot reach with SystemParametersInfo. The host starts its own
- * executable as the console user (the same launch path as applications) with
- * helper_argument, and the helper prints what it changed.
+ * in session 0 cannot reach. The host starts its own executable as the console
+ * user with helper_argument. The helper prints every old value before it
+ * writes any, so the host learns the originals even if it has to kill it.
+ *
+ * The originals are kept in %ProgramData%\PLANK\pen-feedback, a folder only
+ * SYSTEM and Administrators can write; if it is any less protected the
+ * feature turns itself off.
  */
 #include "pen_feedback.h"
 
 #include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
 #include <wtsapi32.h>
 
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -36,6 +41,7 @@
 #include <system_error>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "src/config.h"
 #include "src/logging.h"
@@ -43,7 +49,14 @@
 #include "src/platform/common.h"
 #include "src/platform/windows/misc.h"
 #include "src/platform/windows/utf_utils.h"
+#include "src/utility.h"
 
+#ifndef SPI_GETGESTUREVISUALIZATION
+  #define SPI_GETGESTUREVISUALIZATION 0x201A
+#endif
+#ifndef SPI_SETGESTUREVISUALIZATION
+  #define SPI_SETGESTUREVISUALIZATION 0x201B
+#endif
 #ifndef SPI_GETPENVISUALIZATION
   #define SPI_GETPENVISUALIZATION 0x201E
 #endif
@@ -58,98 +71,43 @@ namespace plank::pen_feedback {
     /// Long enough for a cold start of the helper on a busy workstation.
     constexpr auto helper_timeout = 10s;
 
-    constexpr wchar_t wisp_pen_key[] = L"Software\\Microsoft\\Wisp\\Pen\\SysEventParameters";
-    constexpr wchar_t hold_mode_name[] = L"HoldMode";
-
     // ---------------------------------------------------------------------
     // Helper side: runs as the console user, in that user's session.
     // ---------------------------------------------------------------------
 
-    /**
-     * @brief Put the helper on the interactive window station and desktop.
-     *
-     * A process started from a service may inherit a window station that is
-     * not the user's; SystemParametersInfo changes apply to the caller's.
-     */
-    void attach_to_user_desktop() {
-      if (HWINSTA station = OpenWindowStationW(L"WinSta0", FALSE, MAXIMUM_ALLOWED)) {
-        SetProcessWindowStation(station);
-      }
-      if (HDESK desktop = OpenDesktopW(L"Default", 0, FALSE, MAXIMUM_ALLOWED)) {
-        SetThreadDesktop(desktop);
-      }
-    }
-
-    std::optional<std::uint32_t> read_pen_visualization() {
-      DWORD value = 0;
-      if (!SystemParametersInfoW(SPI_GETPENVISUALIZATION, 0, &value, 0)) {
+    std::optional<std::uint32_t> read_setting(const UINT get_action) {
+      UINT value = 0;
+      if (!SystemParametersInfoW(get_action, 0, &value, 0)) {
         return std::nullopt;
       }
       return value;
     }
 
     /**
-     * @brief Set pen visualization for this sign-in only.
-     *
-     * The documentation is unclear whether the value is passed in pvParam or
-     * pointed to by it, so each form is tried and the one that reads back wins.
+     * @brief Set a visualization setting for this sign-in only, and check it took.
      */
-    bool write_pen_visualization(const std::uint32_t value) {
-      DWORD pointed_to = value;
-      const std::array attempts {
-        std::pair {UINT {0}, reinterpret_cast<PVOID>(static_cast<ULONG_PTR>(value))},
-        std::pair {UINT {0}, static_cast<PVOID>(&pointed_to)},
-        std::pair {static_cast<UINT>(value), PVOID {nullptr}},
-      };
-      for (const auto &[ui_param, pv_param] : attempts) {
-        if (SystemParametersInfoW(SPI_SETPENVISUALIZATION, ui_param, pv_param, SPIF_SENDCHANGE) &&
-            read_pen_visualization() == value) {
-          return true;
-        }
-      }
-      return false;
-    }
-
-    /**
-     * @brief Read HoldMode.
-     *
-     * @return No value on error; otherwise the value, itself empty when HoldMode does not exist.
-     */
-    std::optional<std::optional<std::uint32_t>> read_hold_mode() {
-      DWORD value = 0;
-      DWORD size = sizeof(value);
-      const auto status = RegGetValueW(HKEY_CURRENT_USER, wisp_pen_key, hold_mode_name, RRF_RT_REG_DWORD, nullptr, &value, &size);
-      if (status == ERROR_SUCCESS) {
-        return std::optional<std::uint32_t> {value};
-      }
-      if (status == ERROR_FILE_NOT_FOUND) {
-        return std::optional<std::uint32_t> {};
-      }
-      return std::nullopt;
-    }
-
-    bool write_hold_mode(const std::uint32_t value) {
-      const DWORD data = value;
-      return RegSetKeyValueW(HKEY_CURRENT_USER, wisp_pen_key, hold_mode_name, REG_DWORD, &data, sizeof(data)) == ERROR_SUCCESS;
-    }
-
-    bool delete_hold_mode() {
-      const auto status = RegDeleteKeyValueW(HKEY_CURRENT_USER, wisp_pen_key, hold_mode_name);
-      return status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND;
+    bool write_setting(const UINT set_action, const UINT get_action, const std::uint32_t value) {
+      UINT setting = value;
+      return SystemParametersInfoW(set_action, 0, &setting, SPIF_SENDCHANGE) &&
+             read_setting(get_action) == value;
     }
 
     int helper_suppress() {
-      saved_t changed;
-      if (const auto old = read_pen_visualization(); old && write_pen_visualization(pen_visualization_off)) {
-        changed.pen_visualization = old;
-      }
-      if (const auto old = read_hold_mode(); old && write_hold_mode(hold_mode_off)) {
-        changed.hold_mode_saved = true;
-        changed.hold_mode = *old;
-      }
-      std::fputs(format_saved(changed).c_str(), stdout);
+      // Report every original before changing anything.
+      saved_t old;
+      old.pen_visualization = read_setting(SPI_GETPENVISUALIZATION);
+      old.gesture_visualization = read_setting(SPI_GETGESTUREVISUALIZATION);
+      std::fputs(format_saved(old).c_str(), stdout);
       std::fflush(stdout);
-      return changed.pen_visualization && changed.hold_mode_saved ? 0 : 1;
+
+      bool changed = !old.empty();
+      if (old.pen_visualization) {
+        changed = write_setting(SPI_SETPENVISUALIZATION, SPI_GETPENVISUALIZATION, suppressed_pen_visualization(*old.pen_visualization)) && changed;
+      }
+      if (old.gesture_visualization) {
+        changed = write_setting(SPI_SETGESTUREVISUALIZATION, SPI_GETGESTUREVISUALIZATION, suppressed_gesture_visualization(*old.gesture_visualization)) && changed;
+      }
+      return changed && old.pen_visualization && old.gesture_visualization ? 0 : 1;
     }
 
     int helper_restore(const int argc, char *argv[]) {
@@ -160,10 +118,10 @@ namespace plank::pen_feedback {
       const auto saved = parse_saved(text);
       bool restored = true;
       if (saved.pen_visualization) {
-        restored = write_pen_visualization(*saved.pen_visualization) && restored;
+        restored = write_setting(SPI_SETPENVISUALIZATION, SPI_GETPENVISUALIZATION, *saved.pen_visualization) && restored;
       }
-      if (saved.hold_mode_saved) {
-        restored = (saved.hold_mode ? write_hold_mode(*saved.hold_mode) : delete_hold_mode()) && restored;
+      if (saved.gesture_visualization) {
+        restored = write_setting(SPI_SETGESTUREVISUALIZATION, SPI_GETGESTUREVISUALIZATION, *saved.gesture_visualization) && restored;
       }
       return restored ? 0 : 1;
     }
@@ -189,10 +147,16 @@ namespace plank::pen_feedback {
       return mutex;
     }
 
-    /// What was saved this run, in case the state file could not be written. Guarded by work_mutex().
+    /// The originals saved this run, in case the state file is lost or damaged. Guarded by work_mutex().
     std::optional<saved_t> &remembered() {
       static std::optional<saved_t> saved;
       return saved;
+    }
+
+    /// Whether the state folder passed its check at host start. Guarded by work_mutex().
+    bool &state_folder_safe() {
+      static bool safe = false;
+      return safe;
     }
 
     std::atomic_bool &exiting() {
@@ -200,47 +164,171 @@ namespace plank::pen_feedback {
       return flag;
     }
 
+    std::filesystem::path state_folder() {
+      return platf::appdata() / L"pen-feedback";
+    }
+
     std::filesystem::path state_file() {
-      return platf::appdata() / "pen-feedback.state";
-    }
-
-    std::optional<saved_t> load_state() {
-      const auto path = state_file();
-      std::error_code error;
-      if (!std::filesystem::exists(path, error)) {
-        return std::nullopt;
-      }
-      std::ifstream file {path, std::ios::binary};
-      std::stringstream text;
-      text << file.rdbuf();
-      return parse_saved(text.str());
-    }
-
-    void save_state(const saved_t &saved) {
-      try {
-        std::ofstream file {state_file(), std::ios::binary | std::ios::trunc};
-        file << format_saved(saved);
-        if (!file) {
-          BOOST_LOG(warning) << "Couldn't save the pen feedback settings to restore"sv;
-        }
-      } catch (const std::exception &error) {
-        BOOST_LOG(warning) << "Couldn't save the pen feedback settings to restore: "sv << error.what();
-      }
-    }
-
-    void remove_state() {
-      std::error_code error;
-      std::filesystem::remove(state_file(), error);
+      return state_folder() / L"pen-feedback.state";
     }
 
     /**
-     * @brief DOMAIN\\user signed in at the console, or empty when nobody is.
+     * @brief The SID of the account this host runs as.
      */
-    std::string console_account() {
-      const DWORD session_id = WTSGetActiveConsoleSessionId();
-      if (session_id == 0xFFFFFFFF) {
+    std::vector<std::uint8_t> own_sid() {
+      HANDLE token = nullptr;
+      if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
         return {};
       }
+      auto close_token = util::fail_guard([token]() {
+        CloseHandle(token);
+      });
+      DWORD size = 0;
+      GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+      std::vector<std::uint8_t> buffer(size);
+      if (size == 0 || !GetTokenInformation(token, TokenUser, buffer.data(), size, &size)) {
+        return {};
+      }
+      const auto sid = reinterpret_cast<TOKEN_USER *>(buffer.data())->User.Sid;
+      const auto *bytes = static_cast<const std::uint8_t *>(sid);
+      return {bytes, bytes + GetLengthSid(sid)};
+    }
+
+    /**
+     * @brief Whether a SID is trusted to write the state folder.
+     */
+    bool trusted_writer(PSID sid, const std::vector<std::uint8_t> &self) {
+      return IsWellKnownSid(sid, WinLocalSystemSid) || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) ||
+             (!self.empty() && EqualSid(sid, const_cast<std::uint8_t *>(self.data())));
+    }
+
+    /**
+     * @brief Check the state folder is a real folder that only trusted accounts can change.
+     */
+    bool folder_is_protected(const std::filesystem::path &folder) {
+      const DWORD attributes = GetFileAttributesW(folder.c_str());
+      if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+          (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return false;
+      }
+
+      PSID owner = nullptr;
+      PACL dacl = nullptr;
+      PSECURITY_DESCRIPTOR descriptor = nullptr;
+      if (GetNamedSecurityInfoW(folder.c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                &owner, nullptr, &dacl, nullptr, &descriptor) != ERROR_SUCCESS) {
+        return false;
+      }
+      auto free_descriptor = util::fail_guard([descriptor]() {
+        LocalFree(descriptor);
+      });
+
+      const auto self = own_sid();
+      if (owner == nullptr || !trusted_writer(owner, self) || dacl == nullptr) {
+        return false;  // a NULL DACL lets everyone in
+      }
+      constexpr ACCESS_MASK write_rights = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_DELETE_CHILD |
+                                           DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+      for (DWORD index = 0; index < dacl->AceCount; ++index) {
+        ACE_HEADER *header = nullptr;
+        if (!GetAce(dacl, index, reinterpret_cast<LPVOID *>(&header))) {
+          return false;
+        }
+        if (header->AceType != ACCESS_ALLOWED_ACE_TYPE || (header->AceFlags & INHERIT_ONLY_ACE) != 0) {
+          continue;
+        }
+        const auto ace = reinterpret_cast<ACCESS_ALLOWED_ACE *>(header);
+        if ((ace->Mask & write_rights) != 0 && !trusted_writer(reinterpret_cast<PSID>(&ace->SidStart), self)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    /**
+     * @brief Create the state folder for SYSTEM and Administrators only, then check it.
+     *
+     * %ProgramData% lets ordinary users add files to the folders under it, so
+     * the state does not live directly in %ProgramData%\PLANK.
+     */
+    bool prepare_state_folder() {
+      const auto folder = state_folder();
+      PSECURITY_DESCRIPTOR descriptor = nullptr;
+      if (ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &descriptor, nullptr)) {
+        SECURITY_ATTRIBUTES security {sizeof(security), descriptor, FALSE};
+        CreateDirectoryW(folder.c_str(), &security);
+        LocalFree(descriptor);
+      }
+      return folder_is_protected(folder);
+    }
+
+    /**
+     * @brief Open the state file without following a link planted in its place.
+     */
+    HANDLE open_state_file(const DWORD access, const DWORD disposition) {
+      const HANDLE file = CreateFileW(state_file().c_str(), access, 0, nullptr, disposition,
+                                      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+      if (file == INVALID_HANDLE_VALUE) {
+        return file;
+      }
+      BY_HANDLE_FILE_INFORMATION information {};
+      if (!GetFileInformationByHandle(file, &information) ||
+          (information.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+        BOOST_LOG(warning) << "Ignoring the pen feedback state file: it is not a plain file"sv;
+        CloseHandle(file);
+        return INVALID_HANDLE_VALUE;
+      }
+      return file;
+    }
+
+    /**
+     * @brief Read the state file.
+     *
+     * @return No value when there is no file; empty() values when it is empty or unreadable.
+     */
+    std::optional<saved_t> load_state() {
+      const HANDLE file = open_state_file(GENERIC_READ, OPEN_EXISTING);
+      if (file == INVALID_HANDLE_VALUE) {
+        const auto error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+          return std::nullopt;
+        }
+        return saved_t {};
+      }
+      std::string text;
+      char buffer[512];
+      DWORD read = 0;
+      while (text.size() < 64 * 1024 && ReadFile(file, buffer, sizeof(buffer), &read, nullptr) && read > 0) {
+        text.append(buffer, read);
+      }
+      CloseHandle(file);
+      return parse_saved(text);
+    }
+
+    void save_state(const saved_t &saved) {
+      const HANDLE file = open_state_file(GENERIC_WRITE, CREATE_ALWAYS);
+      if (file == INVALID_HANDLE_VALUE) {
+        BOOST_LOG(warning) << "Couldn't save the pen feedback settings to restore: "sv << GetLastError();
+        return;
+      }
+      const auto text = format_saved(saved);
+      DWORD written = 0;
+      if (!WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) || written != text.size() ||
+          !FlushFileBuffers(file)) {
+        BOOST_LOG(warning) << "Couldn't save the pen feedback settings to restore: "sv << GetLastError();
+      }
+      CloseHandle(file);
+    }
+
+    void remove_state() {
+      // DeleteFileW removes a link itself, never its target.
+      DeleteFileW(state_file().c_str());
+    }
+
+    /**
+     * @brief DOMAIN\\user signed in to a session, or empty when nobody is.
+     */
+    std::string session_account(const DWORD session_id) {
       LPWSTR user = nullptr;
       DWORD user_bytes = 0;
       if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, session_id, WTSUserName, &user, &user_bytes) ||
@@ -265,6 +353,23 @@ namespace plank::pen_feedback {
       return utf_utils::to_utf8(account);
     }
 
+    /**
+     * @brief The console session and its user, looked up once so both name the same session.
+     */
+    struct console_user_t {
+      DWORD session_id {0xFFFFFFFF};  ///< Active console session.
+      std::string account;  ///< DOMAIN\\user signed in to it; empty when nobody is.
+    };
+
+    console_user_t console_user() {
+      console_user_t user;
+      user.session_id = WTSGetActiveConsoleSessionId();
+      if (user.session_id != 0xFFFFFFFF) {
+        user.account = session_account(user.session_id);
+      }
+      return user;
+    }
+
     std::string helper_command(const std::string &arguments) {
       std::wstring path(MAX_PATH, L'\0');
       const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
@@ -273,35 +378,34 @@ namespace plank::pen_feedback {
     }
 
     /**
-     * @brief Put the saved settings back, if their owner is the one signed in. Holds work_mutex().
+     * @brief Put the originals back, if their owner is the one signed in. Holds work_mutex().
      */
     void restore_locked() {
-      auto saved = load_state();
-      if (!saved) {
-        saved = remembered();
-      }
-      if (!saved) {
+      if (!state_folder_safe()) {
         return;
       }
-      if (saved->empty()) {
-        remove_state();
-        remembered().reset();
+      const auto from_file = load_state();
+      const auto saved = pending_originals(from_file, remembered());
+      if (!saved) {
+        if (from_file) {
+          remove_state();
+        }
         return;
       }
 
-      const auto account = console_account();
-      if (account.empty()) {
+      const auto user = console_user();
+      if (user.account.empty()) {
         BOOST_LOG(info) << "Nobody is signed in at the console; Windows pen feedback for "sv
                         << saved->account << " will be restored when they are"sv;
         return;
       }
-      if (!saved->account.empty() && account != saved->account) {
+      if (!belongs_to(*saved, user.account)) {
         BOOST_LOG(info) << "Windows pen feedback settings of "sv << saved->account << " wait to be restored; "sv
-                        << account << " is signed in, so nothing is changed"sv;
+                        << user.account << " is signed in, so nothing is changed"sv;
         return;
       }
 
-      auto values = saved.value();
+      auto values = *saved;
       values.account.clear();
       std::string arguments = "restore";
       std::istringstream lines {format_saved(values)};
@@ -309,71 +413,55 @@ namespace plank::pen_feedback {
         arguments += ' ' + line;
       }
 
-      std::string output;
-      const auto exit_code = platf::run_hidden_as_console_user(helper_command(arguments), output, helper_timeout);
-      if (!exit_code || *exit_code != 0) {
-        BOOST_LOG(warning) << "Couldn't restore Windows pen feedback for "sv << account
+      const auto run = platf::run_hidden_in_session(user.session_id, helper_command(arguments), helper_timeout);
+      if (!run.finished || run.exit_code != 0) {
+        BOOST_LOG(warning) << "Couldn't restore Windows pen feedback for "sv << user.account
                            << "; trying again after the next stream"sv;
         return;
       }
       remove_state();
       remembered().reset();
-      BOOST_LOG(info) << "Restored Windows pen feedback for "sv << account;
+      BOOST_LOG(info) << "Restored Windows pen feedback for "sv << user.account;
     }
 
     /**
-     * @brief Turn pen feedback off for the console user and record the old values. Holds work_mutex().
+     * @brief Turn pen feedback off for the console user and record the originals. Holds work_mutex().
      */
     void suppress_locked() {
-      const auto account = console_account();
-      if (account.empty()) {
+      if (!state_folder_safe()) {
+        return;
+      }
+      const auto user = console_user();
+      if (user.account.empty()) {
         BOOST_LOG(info) << "Nobody is signed in at the console; leaving Windows pen feedback alone"sv;
         return;
       }
 
-      auto existing = load_state();
-      if (!existing) {
-        existing = remembered();
-      }
-      if (existing && !existing->empty() && !existing->account.empty() && existing->account != account) {
-        BOOST_LOG(info) << "Windows pen feedback settings of "sv << existing->account << " still wait to be restored; "sv
-                        << "leaving those of "sv << account << " alone"sv;
+      const auto pending = pending_originals(load_state(), remembered());
+      if (pending && !belongs_to(*pending, user.account)) {
+        BOOST_LOG(info) << "Windows pen feedback settings of "sv << pending->account << " still wait to be restored; "sv
+                        << "leaving those of "sv << user.account << " alone"sv;
         return;
       }
 
-      std::string output;
-      const auto exit_code = platf::run_hidden_as_console_user(helper_command("suppress"), output, helper_timeout);
-      if (!exit_code) {
+      const auto run = platf::run_hidden_in_session(user.session_id, helper_command("suppress"), helper_timeout);
+      if (!run.started) {
         return;
       }
-
-      auto changed = parse_saved(output);
-      changed.account = account;
-      // Settings left off by an earlier host are already PLANK's; keep the
-      // user's real values from back then.
-      if (existing && !existing->empty()) {
-        if (existing->pen_visualization) {
-          changed.pen_visualization = existing->pen_visualization;
-        }
-        if (existing->hold_mode_saved) {
-          changed.hold_mode_saved = true;
-          changed.hold_mode = existing->hold_mode;
-        }
-      }
-      if (changed.empty()) {
-        BOOST_LOG(warning) << "Couldn't turn Windows pen feedback off for "sv << account;
+      // The helper printed the originals before writing, so they are saved
+      // even when it failed or had to be killed afterwards.
+      const auto saved = keep_first_originals(pending, parse_saved(run.output), user.account);
+      if (saved.empty()) {
+        BOOST_LOG(warning) << "Couldn't turn Windows pen feedback off for "sv << user.account;
         return;
       }
+      save_state(saved);
+      remembered() = saved;
 
-      save_state(changed);
-      remembered() = changed;
-      if (*exit_code != 0) {
-        BOOST_LOG(warning) << "Turned only part of Windows pen feedback off for "sv << account
-                           << (changed.pen_visualization ? ""sv : " (pen visualization unchanged)"sv)
-                           << (changed.hold_mode_saved ? ""sv : " (press and hold unchanged)"sv);
+      if (!run.finished || run.exit_code != 0) {
+        BOOST_LOG(warning) << "Turned only part of Windows pen feedback off for "sv << user.account;
       } else {
-        BOOST_LOG(info) << "Turned Windows pen feedback off for "sv << account
-                        << " while the stream runs; press and hold changes from the next sign-in"sv;
+        BOOST_LOG(info) << "Turned Windows pen feedback off for "sv << user.account << " while the stream runs"sv;
       }
     }
 
@@ -430,6 +518,12 @@ namespace plank::pen_feedback {
 
   void restore_saved_if_any() {
     std::lock_guard work {work_mutex()};
+    state_folder_safe() = prepare_state_folder();
+    if (!state_folder_safe()) {
+      BOOST_LOG(warning) << "Pen feedback suppression is off: "sv << state_folder().string()
+                         << " can be changed by accounts other than SYSTEM and Administrators"sv;
+      return;
+    }
     if (load_state()) {
       BOOST_LOG(info) << "Restoring Windows pen feedback left off by an earlier PLANK session"sv;
     }
@@ -446,7 +540,6 @@ namespace plank::pen_feedback {
     if (argc < 1) {
       return 2;
     }
-    attach_to_user_desktop();
     const std::string_view mode {argv[0]};
     if (mode == "suppress"sv) {
       return helper_suppress();

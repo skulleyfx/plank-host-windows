@@ -5,12 +5,12 @@
  * The host runs as SYSTEM in session 0, but pen feedback is a per-user setting
  * held in the artist's own session. The host therefore starts its own
  * executable in the console user's session with helper_argument; that helper
- * reads the old values, writes the new ones and prints what it changed.
+ * prints every old value before it writes the new ones.
  *
- * What was changed is written to %ProgramData%\PLANK\pen-feedback.state before
- * the stream goes on, so the next host start puts it back if the host died
- * mid-session. Every failure only logs a warning; a stream never waits for or
- * fails because of this.
+ * The old values are written to %ProgramData%\PLANK\pen-feedback, a folder
+ * only SYSTEM and Administrators can change, so the next host start puts them
+ * back if the host died mid-session. Every failure only logs a warning; a
+ * stream never waits for or fails because of this.
  */
 #pragma once
 
@@ -38,9 +38,11 @@ namespace plank::pen_feedback {
   void stream_ended(shared_screen::role_e role);
 
   /**
-   * @brief Put back settings left changed by an earlier host, if their owner is signed in.
+   * @brief Check the state folder, then put back settings left changed by an earlier host.
    *
-   * Blocks for at most a few seconds; call at host start.
+   * Turns the feature off for this run when the state folder is writable by
+   * anyone but SYSTEM and Administrators. Blocks for at most a few seconds;
+   * call at host start.
    */
   void restore_saved_if_any();
 
@@ -52,8 +54,8 @@ namespace plank::pen_feedback {
   /**
    * @brief Entry point of the helper that runs in the console user's session.
    *
-   * `suppress` turns feedback off and prints the old values; `restore` followed
-   * by key=value arguments puts them back.
+   * `suppress` prints the old values and then turns feedback off; `restore`
+   * followed by key=value arguments puts them back.
    *
    * @param argc Arguments after helper_argument.
    * @param argv Arguments after helper_argument.

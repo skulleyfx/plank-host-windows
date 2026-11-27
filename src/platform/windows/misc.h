@@ -7,7 +7,6 @@
 // standard includes
 #include <chrono>
 #include <filesystem>
-#include <optional>
 #include <string>
 #include <string_view>
 
@@ -55,15 +54,26 @@ namespace platf {
   bool getFileVersionInfo(const std::filesystem::path &file_path, std::string &version_str);
 
   /**
-   * @brief Run a command without a window as the user signed in at the console, and capture its output.
-   *
-   * Uses the same token and launch path as application launches, so a host
-   * running as SYSTEM starts the command in the console user's own session.
-   *
-   * @param cmd Command line; the executable path should be quoted.
-   * @param output Receives what the command wrote to stdout and stderr.
-   * @param timeout How long to wait before the command is killed.
-   * @return The exit code, or no value when the command could not start or did not finish in time.
+   * @brief Result of run_hidden_in_session().
    */
-  std::optional<DWORD> run_hidden_as_console_user(const std::string &cmd, std::string &output, std::chrono::milliseconds timeout);
+  struct hidden_run_t {
+    bool started {};  ///< Whether the process was created.
+    bool finished {};  ///< Whether it exited by itself within the timeout.
+    DWORD exit_code {1};  ///< Exit code when finished.
+    std::string output;  ///< What it wrote to stdout and stderr, kept even when it was killed.
+  };
+
+  /**
+   * @brief Run a command without a window as the user of one session, and capture its output.
+   *
+   * A host running as SYSTEM starts the command with that session's user token
+   * on winsta0\default; otherwise it runs as the host's own user. Output goes
+   * through an anonymous pipe.
+   *
+   * @param session_id Session whose user runs the command; the caller resolves it once.
+   * @param cmd Command line; the executable path should be quoted.
+   * @param timeout How long to wait before the command is killed.
+   * @return What happened, and whatever the command printed.
+   */
+  hidden_run_t run_hidden_in_session(DWORD session_id, const std::string &cmd, std::chrono::milliseconds timeout);
 }  // namespace platf
