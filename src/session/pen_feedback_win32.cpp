@@ -372,7 +372,8 @@ namespace plank::pen_feedback {
       }
       BY_HANDLE_FILE_INFORMATION information {};
       if (!GetFileInformationByHandle(file, &information) ||
-          (information.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+          (information.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 ||
+          information.nNumberOfLinks != 1) {
         BOOST_LOG(warning) << "Ignoring the pen feedback state file: it is not a plain file"sv;
         CloseHandle(file);
         return INVALID_HANDLE_VALUE;

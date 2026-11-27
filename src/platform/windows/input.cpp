@@ -589,10 +589,8 @@ namespace platf {
       // and reports it suppressed. The client hides its own pointer while the
       // pen is active and draws this one, so keep reporting it as shown.
       if ((info.flags & CURSOR_SUPPRESSED) != 0) {
+        // A null cursor is an app hiding the pointer on purpose; keep that hidden.
         info.flags |= CURSOR_SHOWING;
-        if (info.hCursor == nullptr) {
-          info.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        }
       }
       return true;
     }
