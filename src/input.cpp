@@ -1510,6 +1510,16 @@ namespace input {
     task_pool.cancel(key_press_repeat_id);
     reset_mouse_buttons();
     reset_keyboard_keys();
+#ifdef _WIN32
+    // The Windows synthetic pen re-injects its state until told otherwise, and
+    // this retained context outlives the connection, so lift the tip and take
+    // the pen out of range now. Other platforms keep their behaviour.
+    platf::pen_update(
+      input->client_context.get(),
+      platf::touch_port_t {},
+      platf::pen_input_t {LI_TOUCH_EVENT_CANCEL_ALL, LI_TOOL_TYPE_UNKNOWN, 0, LI_TILT_UNKNOWN, LI_ROT_UNKNOWN, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}
+    );
+#endif
     // Keep the host UHID/XInput endpoints stable while this retained session
     // is resumable. The replacement transport must re-present the same USB
     // identity and descriptors before tablet reports are accepted again.

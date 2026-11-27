@@ -102,8 +102,18 @@ namespace platf {
     // Windows if not repeated within about a second, so the current state is refreshed.
     constexpr auto pen_repeat_interval = 50ms;  ///< How often the pen state is re-injected.
 
-    // A lost "up" must not leave the tip down, or the pen in range, forever.
-    constexpr auto pen_idle_release = 30s;  ///< Silence after which an active pen is released.
+    // The client only sends pen packets when something changes, so a pen held
+    // still on the tablet goes quiet. While the tip is down that is a held
+    // stroke or drag (Nuke, Flame) and must keep going; the client's "up" is
+    // delivered reliably and a disconnect releases the pen (input::reset), so
+    // this is only a last-resort backstop.
+    constexpr auto pen_contact_idle_release = 10min;  ///< Silence after which a pressed pen is released.
+
+    // A hovering pen that goes quiet is usually lying on the tablet while the
+    // artist uses the mouse. Re-injecting its position would drag the cursor
+    // back to the pen every 50 ms, so a quiet hover ends after a short while;
+    // the next movement brings the pen back in range.
+    constexpr auto pen_hover_idle_release = 500ms;  ///< Silence after which a hovering pen leaves range.
 
     // These are edge-triggered pointer state flags that are cleared after each injection.
     constexpr auto edge_triggered_pointer_flags = POINTER_FLAG_DOWN | POINTER_FLAG_UP | POINTER_FLAG_CANCELED | POINTER_FLAG_UPDATE;
@@ -220,8 +230,17 @@ namespace platf {
         return;
       }
 
-      if (std::chrono::steady_clock::now() - pen->last_event > pen_idle_release) {
-        BOOST_LOG(info) << "Virtual pen input went quiet; releasing it"sv;
+      // A held barrel button counts as pressed too: lifting it would end a drag.
+      const bool pressed = (pen->info.penInfo.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0 ||
+                           (pen->info.penInfo.penFlags & PEN_FLAG_BARREL) != 0;
+      const auto quiet = std::chrono::steady_clock::now() - pen->last_event;
+      if (pressed && quiet > pen_contact_idle_release) {
+        BOOST_LOG(warning) << "Virtual pen has been pressed with no input for 10 minutes; lifting it"sv;
+        release_pen_locked(*pen, false);
+        return;
+      }
+      if (!pressed && quiet > pen_hover_idle_release) {
+        // Not worth a log line: this happens every time the pen stops hovering.
         release_pen_locked(*pen, false);
         return;
       }
@@ -362,7 +381,9 @@ namespace platf {
       return;
     }
     if (!api.available()) {
-      BOOST_LOG(warning) << "Pen input requires Windows 10 1809 or later"sv;
+      if (pen_event.eventType != LI_TOUCH_EVENT_CANCEL_ALL) {
+        BOOST_LOG(warning) << "Pen input requires Windows 10 1809 or later"sv;
+      }
       return;
     }
 
@@ -414,6 +435,20 @@ namespace platf {
     } else if (event_type == LI_TOUCH_EVENT_UP && !was_in_contact) {
       // Nothing to lift. Stay in range if we were.
       event_type = pointer.pointerFlags & POINTER_FLAG_INRANGE ? LI_TOUCH_EVENT_HOVER : LI_TOUCH_EVENT_HOVER_LEAVE;
+    }
+#ifdef LI_TOUCH_EVENT_BUTTON_ONLY
+    else if (event_type == LI_TOUCH_EVENT_BUTTON_ONLY && pointer.pointerFlags == POINTER_FLAG_NONE) {
+      // Windows only takes buttons from a pen in range. A still, hovering pen
+      // has been taken out of range (pen_hover_idle_release), but the client
+      // only sends buttons while the pen is in proximity and includes its
+      // position, so bring it back in range there with the button.
+      event_type = LI_TOUCH_EVENT_HOVER;
+    }
+#endif
+
+    if (event_type == LI_TOUCH_EVENT_HOVER_LEAVE && pointer.pointerFlags == POINTER_FLAG_NONE) {
+      // Already out of range (for example after a quiet hover); Windows would reject the update.
+      return;
     }
 
     if (event_type == LI_TOUCH_EVENT_CANCEL) {
@@ -481,8 +516,12 @@ namespace platf {
 
     if (!inject_pen_locked(*pen)) {
       BOOST_LOG(warning) << "Failed to inject virtual pen input: "sv << GetLastError();
-      // Don't leave Windows believing a stale state; forget it.
       pointer.pointerFlags &= ~edge_triggered_pointer_flags;
+      if (event_type == LI_TOUCH_EVENT_DOWN) {
+        // Windows never saw the tip go down, so the next move must press it
+        // again (it becomes a down) rather than update a stroke that never began.
+        pointer.pointerFlags &= ~POINTER_FLAG_INCONTACT;
+      }
       return;
     }
 
