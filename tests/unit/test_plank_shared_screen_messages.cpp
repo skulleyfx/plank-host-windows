@@ -13,20 +13,20 @@
 namespace messages = plank::shared_screen::messages;
 
 TEST(PlankSharedScreenMessages, EncodesJoinRequest) {
-  const auto json = nlohmann::json::parse(messages::join_request(7, "SKULLEYFX\\casey"));
+  const auto json = nlohmann::json::parse(messages::join_request(7, "EXAMPLE\\user1"));
   EXPECT_EQ(json["t"], "join_request");
   EXPECT_EQ(json["id"], 7);
-  EXPECT_EQ(json["account"], "SKULLEYFX\\casey");
+  EXPECT_EQ(json["account"], "EXAMPLE\\user1");
 }
 
 TEST(PlankSharedScreenMessages, EncodesCancelControlRequestAndState) {
   EXPECT_EQ(nlohmann::json::parse(messages::request_cancel(3, "join"))["t"], "request_cancel");
   EXPECT_EQ(nlohmann::json::parse(messages::request_cancel(3, "control"))["kind"], "control");
   EXPECT_EQ(nlohmann::json::parse(messages::request_cancel(3, "join"))["id"], 3);
-  const auto request = nlohmann::json::parse(messages::control_request(9, "alan"));
+  const auto request = nlohmann::json::parse(messages::control_request(9, "user3"));
   EXPECT_EQ(request["t"], "control_request");
   EXPECT_EQ(request["id"], 9);
-  EXPECT_EQ(request["account"], "alan");
+  EXPECT_EQ(request["account"], "user3");
   const auto state = nlohmann::json::parse(messages::control_state(true, "granted"));
   EXPECT_EQ(state["t"], "control_state");
   EXPECT_EQ(state["has_control"], true);
@@ -39,10 +39,10 @@ TEST(PlankSharedScreenMessages, EncodesWatchersIncludingEmptyList) {
   ASSERT_TRUE(empty["viewers"].is_array());
   EXPECT_TRUE(empty["viewers"].empty());
 
-  const auto two = nlohmann::json::parse(messages::watchers({{1, "casey", false}, {2, "chris", true}}));
+  const auto two = nlohmann::json::parse(messages::watchers({{1, "user1", false}, {2, "user2", true}}));
   ASSERT_EQ(two["viewers"].size(), 2u);
   EXPECT_EQ(two["viewers"][0]["id"], 1);
-  EXPECT_EQ(two["viewers"][0]["account"], "casey");
+  EXPECT_EQ(two["viewers"][0]["account"], "user1");
   EXPECT_EQ(two["viewers"][0]["control"], false);
   EXPECT_EQ(two["viewers"][1]["control"], true);
 }

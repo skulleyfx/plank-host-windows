@@ -35,7 +35,7 @@ TEST(SecondFactorWait, ChargesEarlierWorkToTheRound) {
 }
 
 TEST(SecondFactorWait, SixteenRoundClientCoversTheDuoPushLifetime) {
-  // Alan's client allows 16 responses; the first carries the password and
+  // The upstream client allows 16 responses; the first carries the password and
   // the result of the 16th is never read, so 15 rounds wait on the push.
   constexpr int waiting_rounds = 15;
   // 15 x 3.8 s = 57 s: just under DUO's 60 s push lifetime, and the push is

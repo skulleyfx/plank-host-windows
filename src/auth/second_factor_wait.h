@@ -5,7 +5,7 @@
  * A push approval is decided on a worker thread while the client keeps asking
  * "is it done yet?" one sign-in round at a time. Each round may wait on the
  * worker for a bounded budget. Every client abandons a request after 5 s, and
- * Alan's client allows only 16 rounds in total, so the budget sets how long a
+ * The upstream client allows only 16 rounds in total, so the budget sets how long a
  * user has to approve: 15 waiting rounds x 3.8 s is about 57 s, just short of
  * DUO's own 60 s push lifetime (the push goes out during the first round, so
  * in practice nearly all of it is covered). The round clock starts when the HTTPS request arrives (not when

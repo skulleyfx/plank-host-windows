@@ -284,7 +284,7 @@ namespace config {
     std::string duo_integration_key;  ///< DUO Auth API integration key.
     std::string duo_secret_key;  ///< DUO Auth API secret key; redacted from logs.
     std::string duo_api_host;  ///< DUO API hostname, e.g. api-XXXXXXXX.duosecurity.com.
-    std::string default_domain;  ///< Domain applied to bare account names, e.g. SKULLEYFX.
+    std::string default_domain;  ///< Domain applied to bare account names, e.g. EXAMPLE.
     bool allow_root_login;  ///< Windows: permit the built-in Administrator (RID 500). Default false.
     int second_factor_resume_minutes;  ///< Minutes a reconnect ticket stays valid after the last streaming activity; 0 disables.
     int second_factor_resume_max_hours;  ///< Hours after the original sign-in at which tickets stop working and the second factor is always asked.

@@ -244,10 +244,10 @@ TEST(PlankSharedScreen, ConsentDecisions) {
 }
 
 TEST(PlankSharedScreen, AdminAuditLineText) {
-  EXPECT_EQ(ss::admin_audit_line("chris", "observe", true), "PLANK admin observe: chris started");
-  EXPECT_EQ(ss::admin_audit_line("chris", "observe", false), "PLANK admin observe: chris ended");
-  EXPECT_EQ(ss::admin_audit_line("SKULLEY\\casey", "takeover", true), "PLANK admin takeover: SKULLEY\\casey started");
-  EXPECT_EQ(ss::admin_audit_line("SKULLEY\\casey", "takeover", false), "PLANK admin takeover: SKULLEY\\casey ended");
+  EXPECT_EQ(ss::admin_audit_line("user2", "observe", true), "PLANK admin observe: user2 started");
+  EXPECT_EQ(ss::admin_audit_line("user2", "observe", false), "PLANK admin observe: user2 ended");
+  EXPECT_EQ(ss::admin_audit_line("EXAMPLE\\user1", "takeover", true), "PLANK admin takeover: EXAMPLE\\user1 started");
+  EXPECT_EQ(ss::admin_audit_line("EXAMPLE\\user1", "takeover", false), "PLANK admin takeover: EXAMPLE\\user1 ended");
 }
 
 TEST(PlankSharedScreen, KeyframeRequestRateLimit) {
